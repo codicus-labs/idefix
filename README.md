@@ -1,4 +1,4 @@
-# idefix
+# <img src="assets/logo.svg" alt="idefix" height="48">
 
 A tiny mock OpenID Connect provider for development and tests. One YAML file
 declares clients and users; the login page lists the users, you click one.

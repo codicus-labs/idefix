@@ -30,7 +30,7 @@ const chevron = `<svg class="chevron" viewBox="0 0 16 16" fill="none" stroke="cu
 func writePage(w http.ResponseWriter, status int, title, body string) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; img-src data:")
 	w.WriteHeader(status)
 	w.Write([]byte(strings.NewReplacer("{{TITLE}}", esc(title), "{{BODY}}", body).Replace(pageHTML)))
 }

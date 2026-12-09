@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-1 0 130 48" role="img" aria-label="idefix">
+  <style>
+    .ink { stroke: #18181b; } .dot { fill: #18181b; } .tag { fill: #4f46e5; } .ring { fill: none; stroke: #4f46e5; }
+    @media (prefers-color-scheme: dark) {
+      .ink { stroke: #f4f4f5; } .dot { fill: #f4f4f5; } .tag { fill: #a5b4fc; } .ring { stroke: #a5b4fc; }
+    }
+  </style>
+  <g class="ink" fill="none" stroke-width="6" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M5 24V44"/>
+    <circle cx="26" cy="32" r="9"/><path d="M35 6V44"/>
+    <path d="M47 32H65A9 9 0 1 0 62.9 37.8"/>
+    <path d="M79 44V16A9 9 0 0 1 88 7"/><path d="M73 24H88"/>
+    <path d="M97 24V44"/>
+    <path d="M108 24L124 44M124 24L108 44"/>
+  </g>
+  <circle class="dot" cx="97" cy="13" r="3.5"/>
+  <circle class="ring" cx="5" cy="4.5" r="2.75" stroke-width="2"/>
+  <circle class="tag" cx="5" cy="13.5" r="5"/>
+</svg>
