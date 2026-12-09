@@ -1,0 +1,12 @@
+{
+  "name": "idefix-browser-tests",
+  "private": true,
+  "description": "Browser tests of idefix: what only a real browser shows (login clicks, form_post under CSP, CORS from another origin)",
+  "type": "module",
+  "scripts": {
+    "test": "playwright test"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.65.2"
+  }
+}

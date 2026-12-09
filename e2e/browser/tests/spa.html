@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8"><title>idefix test SPA</title></head>
+<body>
+<pre id="out">starting</pre>
+<script>
+// A public client as single-page apps run it: PKCE with WebCrypto, then
+// cross-origin fetches to the token, userinfo and revocation endpoints.
+const ISSUER = 'http://127.0.0.1:18080';
+const CLIENT = 'spa';
+const REDIRECT = location.origin + '/callback';
+const show = (text) => { document.getElementById('out').textContent = text; };
+const b64url = (bytes) => btoa(String.fromCharCode(...new Uint8Array(bytes)))
+  .replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+
+async function main() {
+  const meta = await (await fetch(ISSUER + '/.well-known/openid-configuration')).json();
+  const params = new URLSearchParams(location.search);
+  if (!params.has('code') && !params.has('error')) {
+    const verifier = b64url(crypto.getRandomValues(new Uint8Array(32)));
+    const challenge = b64url(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier)));
+    const state = b64url(crypto.getRandomValues(new Uint8Array(16)));
+    sessionStorage.setItem('flow', JSON.stringify({ verifier, state }));
+    location.assign(meta.authorization_endpoint + '?' + new URLSearchParams({
+      client_id: CLIENT, response_type: 'code', scope: 'openid profile email',
+      redirect_uri: REDIRECT, state, code_challenge: challenge, code_challenge_method: 'S256',
+    }));
+    return;
+  }
+  if (params.has('error')) throw new Error(params.get('error'));
+  const { verifier, state } = JSON.parse(sessionStorage.getItem('flow'));
+  if (params.get('state') !== state) throw new Error('state mismatch');
+  if (params.get('iss') !== meta.issuer) throw new Error('iss mismatch');
+
+  // A form body is a CORS "simple request": no preflight.
+  const tok = await (await fetch(meta.token_endpoint, { method: 'POST', body: new URLSearchParams({
+    grant_type: 'authorization_code', code: params.get('code'), client_id: CLIENT,
+    redirect_uri: REDIRECT, code_verifier: verifier,
+  }) })).json();
+  if (!tok.access_token) throw new Error('token: ' + JSON.stringify(tok));
+  // The Authorization header makes the browser send a preflight first.
+  const info = await (await fetch(meta.userinfo_endpoint, {
+    headers: { Authorization: 'Bearer ' + tok.access_token },
+  })).json();
+  const revoke = await fetch(meta.revocation_endpoint, { method: 'POST', body: new URLSearchParams({
+    token: tok.access_token, client_id: CLIENT,
+  }) });
+  show(`signed in as ${info.sub} <${info.email}>, revoke ${revoke.status}`);
+}
+main().catch((e) => show('error: ' + e.message));
+</script>
+</body>
+</html>

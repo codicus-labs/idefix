@@ -1,0 +1,31 @@
+# yaml-language-server: $schema=../../schema/idefix.schema.json
+
+# idefix for the browser tests; playwright.config.ts starts it.
+issuer: http://127.0.0.1:18080
+listen: 127.0.0.1:18080
+
+clients:
+  # The example app (../../example).
+  - id: demo
+    secret: demo-secret
+    redirect_uris: [http://127.0.0.1:13000/callback]
+    post_logout_redirect_uris: [http://127.0.0.1:13000/]
+  # The single-page app in tests/spa.html, served on another origin.
+  - id: spa
+    redirect_uris: [http://127.0.0.1:3100/callback]
+    require_pkce: true
+  # A client that receives its response as form_post.
+  - id: formpost
+    secret: formpost-secret
+    redirect_uris: [http://127.0.0.1:3100/callback]
+
+users:
+  - id: alice
+    claims:
+      name: Alice Admin
+      email: alice@example.com
+      email_verified: true
+  - id: bob
+    claims:
+      name: Bob Builder
+      email: bob@example.com
