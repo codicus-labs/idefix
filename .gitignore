@@ -1,4 +1,5 @@
 /idefix
+/dist/
 /example/example
 # Local configs, e.g. with a machine-specific issuer.
 *.local.yaml

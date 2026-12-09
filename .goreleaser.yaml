@@ -1,0 +1,109 @@
+# Builds a release from a vX.Y.Z tag: binaries, archives, checksums, the GitHub
+# Release and the container image. How to cut a release is in docs/releasing.md.
+version: 2
+
+project_name: idefix
+
+builds:
+  - id: idefix
+    main: ./cmd/idefix
+    binary: idefix
+    env:
+      - CGO_ENABLED=0
+    goos: [linux, darwin, windows]
+    goarch: [amd64, arm64]
+    flags:
+      - -trimpath
+    ldflags:
+      - -s -w
+      - -X main.version={{ .Version }}
+      - -X main.commit={{ .ShortCommit }}
+      - -X main.date={{ .CommitDate }}
+    # The commit date instead of the build time keeps builds of the same commit reproducible.
+    mod_timestamp: "{{ .CommitTimestamp }}"
+
+archives:
+  - id: idefix
+    ids: [idefix]
+    formats: [tar.gz]
+    format_overrides:
+      - goos: windows
+        formats: [zip]
+    name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    files:
+      - README.md
+      - idefix.yaml
+      - schema/idefix.schema.json
+
+checksum:
+  name_template: checksums.txt
+
+snapshot:
+  # No "+" build metadata: Docker tags don't allow it.
+  version_template: "{{ incpatch .Version }}-snapshot.{{ .ShortCommit }}"
+
+changelog:
+  use: git
+  sort: asc
+  abbrev: 7
+  filters:
+    exclude:
+      - "^Merge "
+      - "^(docs|test|ci|style)(\\(.+\\))?!?:"
+  # Conventional Commits are grouped by type; older commits without a type
+  # land in "Other changes".
+  groups:
+    - title: Breaking changes
+      regexp: "^\\w+(\\(.+\\))?!:"
+      order: 0
+    - title: Features
+      regexp: "^feat(\\(.+\\))?:"
+      order: 1
+    - title: Fixes
+      regexp: "^fix(\\(.+\\))?:"
+      order: 2
+    - title: Dependencies
+      regexp: "^(chore|build)\\(deps\\)!?:|^Update .+ to |^Lock file maintenance"
+      order: 3
+    - title: Other changes
+      order: 4
+
+release:
+  github:
+    owner: codicus-labs
+    name: idefix
+  # Tags with a suffix such as v0.2.0-rc.1 become pre-releases.
+  prerelease: auto
+  mode: replace
+
+dockers_v2:
+  - id: idefix
+    ids: [idefix]
+    dockerfile: Dockerfile
+    extra_files:
+      - idefix.yaml
+    images:
+      - ghcr.io/codicus-labs/idefix
+    # Empty tags are skipped, so pre-releases get only their exact version.
+    tags:
+      - "{{ .Version }}"
+      - "{{ if not .Prerelease }}{{ .Major }}.{{ .Minor }}{{ end }}"
+      - "{{ if not .Prerelease }}{{ .Major }}{{ end }}"
+      - "{{ if not .Prerelease }}latest{{ end }}"
+    platforms:
+      - linux/amd64
+      - linux/arm64
+    labels: &oci
+      org.opencontainers.image.title: idefix
+      org.opencontainers.image.description: Tiny mock OpenID Connect provider, configured by one YAML file
+      org.opencontainers.image.source: https://github.com/codicus-labs/idefix
+      org.opencontainers.image.url: https://github.com/codicus-labs/idefix
+      org.opencontainers.image.documentation: https://github.com/codicus-labs/idefix#readme
+      org.opencontainers.image.version: "{{ .Version }}"
+      org.opencontainers.image.revision: "{{ .FullCommit }}"
+      org.opencontainers.image.created: "{{ .CommitDate }}"
+    # GHCR reads the description and source from the multi-arch index's annotations.
+    annotations: *oci
+    sbom: true
+    flags:
+      - --provenance=mode=max

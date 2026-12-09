@@ -8,12 +8,23 @@ Not for production: anyone who reaches the login page can sign in as anyone.
 
 ## Run
 
+With Docker, using the image for `linux/amd64` and `linux/arm64`:
+
+```sh
+docker run --rm -p 8080:8080 \
+  -v $PWD/idefix.yaml:/etc/idefix/config.yaml:ro \
+  ghcr.io/codicus-labs/idefix
+```
+
+Or download a binary from the
+[releases](https://github.com/codicus-labs/idefix/releases), or run from
+source:
+
 ```sh
 go run ./cmd/idefix -config idefix.yaml
-# or
-docker build -t idefix .
-docker run --rm -p 8080:8080 -v $PWD/idefix.yaml:/etc/idefix/config.yaml idefix
 ```
+
+`idefix -version` prints the version.
 
 The config path comes from `-config`, else `$IDEFIX_CONFIG`, else
 `idefix.yaml`. See [idefix.yaml](idefix.yaml) for every option. Keep
@@ -116,7 +127,7 @@ In Docker, `/data` is writable for this:
 
 ```sh
 docker run -p 8080:8080 -v idefix-data:/data \
-  -v $PWD/idefix.yaml:/etc/idefix/config.yaml:ro idefix
+  -v $PWD/idefix.yaml:/etc/idefix/config.yaml:ro ghcr.io/codicus-labs/idefix
 ```
 
 ## Docker Compose: one issuer for browser and backend
@@ -142,3 +153,7 @@ cd example && go run .                     # app on http://localhost:3000
 
 The app reads `OIDC_ISSUER`, `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET`, `APP_URL`
 and `LISTEN`; the defaults match the `my-app` client in `idefix.yaml`.
+
+## Releasing
+
+See [docs/releasing.md](docs/releasing.md).
