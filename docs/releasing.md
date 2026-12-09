@@ -14,11 +14,11 @@ version tag is pushed.
 
    ```sh
    git switch main && git pull
-   git tag -a v0.2.0 -m v0.2.0
-   git push origin v0.2.0
+   git tag -a v1.1.0 -m v1.1.0
+   git push origin v1.1.0
    ```
 
-   A tag with a suffix, such as `v0.2.0-rc.1`, is released as a pre-release.
+   A tag with a suffix, such as `v1.1.0-rc.1`, is released as a pre-release.
 3. The `Release` workflow (`.github/workflows/release.yml`) runs the CI checks
    on the tag, then `goreleaser release`, then attests the archives. When it
    finishes, the release is on the repository's Releases page and the image on
@@ -31,8 +31,7 @@ instead, delete the release and the tag on GitHub first.
 To try the release build locally, without publishing anything:
 
 ```sh
-mise exec -- goreleaser check
-mise exec -- goreleaser release --snapshot --clean   # builds into dist/ and loads the images into Docker
+mise run snapshot   # builds into dist/ and loads the images into Docker
 docker run --rm ghcr.io/codicus-labs/idefix:latest-amd64 -version
 ```
 

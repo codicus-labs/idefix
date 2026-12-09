@@ -3,3 +3,65 @@ go = "1.27.4"
 goreleaser = "2.20.5"
 jsonschema = "17.3.3"
 node = "26.14.0"
+
+# Run with `mise run <task>`; `mise tasks` lists them. CI runs the same tasks.
+
+[tasks.dev]
+description = "Run idefix from source with idefix.yaml"
+run = "go run ./cmd/idefix -config idefix.yaml"
+
+[tasks.demo]
+description = "Run the example app on http://localhost:3000"
+dir = "example"
+run = "go run ."
+
+[tasks.generate]
+description = "Regenerate the config schema from the Go structs"
+run = "go generate ./internal/config"
+
+[tasks.fmt]
+description = "Format all Go code"
+run = "gofmt -w ."
+
+[tasks.lint]
+description = "Check formatting and vet all Go modules"
+run = [
+  'test -z "$(gofmt -l . | tee /dev/stderr)"',
+  "go vet ./...",
+  "cd example && go vet ./...",
+  "cd e2e && go vet ./...",
+]
+
+[tasks.test]
+description = "Run the unit tests"
+run = "go test -race ./..."
+
+[tasks.e2e]
+description = "Run the end-to-end tests; set IDEFIX_E2E_IMAGE to test an image"
+dir = "e2e"
+run = "go test -count=1 ./..."
+
+[tasks."schema:check"]
+description = "Lint the schema and validate the configs against it"
+run = [
+  "jsonschema lint schema/idefix.schema.json",
+  "jsonschema validate schema/idefix.schema.json idefix.yaml e2e/browser/idefix.browser.yaml",
+]
+
+[tasks.check]
+description = "Everything CI checks except the browser tests"
+depends = ["lint", "test", "e2e", "schema:check"]
+
+[tasks."browser:install"]
+description = "Install the browser test dependencies and Chromium"
+dir = "e2e/browser"
+run = ["npm ci", "npx playwright install chromium"]
+
+[tasks.browser]
+description = "Run the Playwright browser tests"
+dir = "e2e/browser"
+run = "npx playwright test"
+
+[tasks.snapshot]
+description = "Build a release locally into dist/, without publishing"
+run = ["goreleaser check", "goreleaser release --snapshot --clean"]
