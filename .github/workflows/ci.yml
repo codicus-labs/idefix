@@ -28,9 +28,17 @@ jobs:
       - name: Check formatting
         run: test -z "$(mise exec -- gofmt -l . example)"
       - name: Vet
-        run: mise exec -- go vet ./... && (cd example && mise exec -- go vet ./...)
+        run: |
+          mise exec -- go vet ./...
+          (cd example && mise exec -- go vet ./...)
+          (cd e2e && mise exec -- go vet ./...)
       - name: Test
         run: mise exec -- go test -race ./...
+      # Against a binary built from this commit; release-snapshot runs the
+      # same tests against the image.
+      - name: End-to-end tests
+        working-directory: e2e
+        run: mise exec -- go test ./...
       - name: Check config schema
         run: |
           mise exec -- jsonschema lint schema/idefix.schema.json
@@ -52,3 +60,32 @@ jobs:
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - run: mise exec -- goreleaser check
       - run: mise exec -- goreleaser release --snapshot --clean
+      - name: End-to-end tests against the snapshot image
+        working-directory: e2e
+        run: mise exec -- go test ./...
+        env:
+          IDEFIX_E2E_IMAGE: ghcr.io/codicus-labs/idefix:latest-amd64
+
+  browser:
+    # What only a real browser shows: clicking through the login page,
+    # form_post under its CSP, CORS from another origin.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca # v5.6.0
+      - name: Install Playwright
+        working-directory: e2e/browser
+        run: |
+          mise exec -- npm ci
+          mise exec -- npx playwright install --with-deps chromium
+      - name: Browser tests
+        working-directory: e2e/browser
+        run: mise exec -- npx playwright test
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        with:
+          name: playwright-report
+          path: e2e/browser/playwright-report/
+          retention-days: 7
