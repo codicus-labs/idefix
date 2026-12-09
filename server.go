@@ -1,0 +1,630 @@
+package main
+
+import (
+	"crypto/sha256"
+	"crypto/subtle"
+	_ "embed"
+	"encoding/base64"
+	"encoding/json"
+	"html"
+	"log/slog"
+	"net/http"
+	"net/url"
+	"slices"
+	"sort"
+	"strings"
+	"time"
+)
+
+//go:embed login.html
+var loginHTML string
+
+type server struct {
+	cfg     *Config
+	signer  *signer
+	store   *store
+	clients map[string]*Client
+	users   map[string]*User
+	claims  *claimFilter
+	// prefix is the issuer's path, so routes live below it.
+	prefix string
+	now    func() time.Time
+}
+
+func newServer(cfg *Config, sg *signer) *server {
+	s := &server{
+		cfg:     cfg,
+		signer:  sg,
+		store:   newStore(),
+		clients: map[string]*Client{},
+		users:   map[string]*User{},
+		claims:  newClaimFilter(cfg),
+		now:     time.Now,
+	}
+	for i := range cfg.Clients {
+		s.clients[cfg.Clients[i].ID] = &cfg.Clients[i]
+	}
+	for i := range cfg.Users {
+		s.users[cfg.Users[i].ID] = &cfg.Users[i]
+	}
+	u, _ := url.Parse(cfg.Issuer)
+	s.prefix = strings.TrimSuffix(u.Path, "/")
+	return s
+}
+
+func (s *server) routes() http.Handler {
+	p := s.prefix
+	mux := http.NewServeMux()
+	mux.HandleFunc(p+"/.well-known/openid-configuration", api(s.discovery, "GET"))
+	// RFC 8414 metadata for plain OAuth clients. The RFC puts an issuer's
+	// path after the well-known part; OIDC-style clients append it instead.
+	mux.HandleFunc(p+"/.well-known/oauth-authorization-server", api(s.discovery, "GET"))
+	if p != "" {
+		mux.HandleFunc("/.well-known/oauth-authorization-server"+p, api(s.discovery, "GET"))
+	}
+	mux.HandleFunc(p+"/keys", api(s.keys, "GET"))
+	mux.HandleFunc(p+"/token", api(s.token, "POST"))
+	mux.HandleFunc(p+"/userinfo", api(s.userinfo, "GET", "POST"))
+	mux.HandleFunc(p+"/introspect", api(s.introspect, "POST"))
+	mux.HandleFunc(p+"/revoke", api(s.revoke, "POST"))
+	mux.HandleFunc(p+"/authorize", s.authorize)
+	mux.HandleFunc("GET "+p+"/logout", s.logout)
+	mux.HandleFunc("GET "+p+"/healthz", func(w http.ResponseWriter, _ *http.Request) {
+		w.Write([]byte("ok\n"))
+	})
+	return mux
+}
+
+// api wraps an endpoint that browsers call from scripts, as single-page apps
+// do: it allows any origin, answers CORS preflights and limits the methods.
+// No cookies are involved, so a wildcard origin is safe.
+func api(h http.HandlerFunc, methods ...string) http.HandlerFunc {
+	allow := strings.Join(append(methods, "OPTIONS"), ", ")
+	return func(w http.ResponseWriter, r *http.Request) {
+		hd := w.Header()
+		hd.Set("Access-Control-Allow-Origin", "*")
+		if r.Method == http.MethodOptions {
+			hd.Set("Access-Control-Allow-Methods", allow)
+			hd.Set("Access-Control-Allow-Headers", "Authorization, Content-Type, DPoP")
+			hd.Set("Access-Control-Max-Age", "86400")
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		if !slices.Contains(methods, r.Method) {
+			hd.Set("Allow", allow)
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		h(w, r)
+	}
+}
+
+func (s *server) discovery(w http.ResponseWriter, _ *http.Request) {
+	iss := s.cfg.Issuer
+	claims := map[string]bool{"iss": true, "sub": true, "aud": true, "exp": true, "iat": true, "auth_time": true, "nonce": true}
+	for _, u := range s.cfg.Users {
+		for k := range u.Claims {
+			claims[k] = true
+		}
+	}
+	names := make([]string, 0, len(claims))
+	for k := range claims {
+		names = append(names, k)
+	}
+	sort.Strings(names)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"issuer":                                        iss,
+		"authorization_endpoint":                        iss + "/authorize",
+		"token_endpoint":                                iss + "/token",
+		"userinfo_endpoint":                             iss + "/userinfo",
+		"jwks_uri":                                      iss + "/keys",
+		"end_session_endpoint":                          iss + "/logout",
+		"introspection_endpoint":                        iss + "/introspect",
+		"revocation_endpoint":                           iss + "/revoke",
+		"response_types_supported":                      []string{"code"},
+		"response_modes_supported":                      []string{"query", "form_post"},
+		"grant_types_supported":                         []string{"authorization_code", "refresh_token", "client_credentials", "password"},
+		"subject_types_supported":                       []string{"public"},
+		"id_token_signing_alg_values_supported":         []string{"RS256"},
+		"scopes_supported":                              s.claims.supportedScopes(),
+		"token_endpoint_auth_methods_supported":         []string{"client_secret_basic", "client_secret_post", "none"},
+		"introspection_endpoint_auth_methods_supported": []string{"client_secret_basic", "client_secret_post"},
+		"revocation_endpoint_auth_methods_supported":    []string{"client_secret_basic", "client_secret_post", "none"},
+		"code_challenge_methods_supported":              []string{"S256", "plain"},
+		"claims_supported":                              names,
+		// RFC 9207: authorization responses carry iss against mix-up attacks.
+		"authorization_response_iss_parameter_supported": true,
+	})
+}
+
+func (s *server) keys(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, s.signer.jwks())
+}
+
+// authorize shows the user picker on GET and issues a code once a user is
+// chosen: by the picker's POST or by a login_hint naming a configured user.
+func (s *server) authorize(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, "invalid request", http.StatusBadRequest)
+		return
+	}
+	q := r.Form
+	client, ok := s.clients[q.Get("client_id")]
+	if !ok {
+		http.Error(w, "unknown client_id", http.StatusBadRequest)
+		return
+	}
+	redirectURI := q.Get("redirect_uri")
+	if redirectURI == "" && len(client.RedirectURIs) == 1 && client.RedirectURIs[0] != "*" {
+		redirectURI = client.RedirectURIs[0]
+	}
+	if redirectURI == "" || !matchURI(client.RedirectURIs, redirectURI) {
+		http.Error(w, "redirect_uri is not registered for this client", http.StatusBadRequest)
+		return
+	}
+	state := q.Get("state")
+	mode := q.Get("response_mode")
+	respond := func(params url.Values) {
+		params.Set("state", state)
+		params.Set("iss", s.cfg.Issuer)
+		if mode == "form_post" {
+			formPost(w, redirectURI, params)
+		} else {
+			redirect(w, r, redirectURI, params)
+		}
+	}
+	fail := func(code, desc string) {
+		respond(url.Values{"error": {code}, "error_description": {desc}})
+	}
+	if mode != "" && mode != "query" && mode != "form_post" {
+		mode = ""
+		fail("invalid_request", "response_mode must be query or form_post")
+		return
+	}
+	if q.Get("response_type") != "code" {
+		fail("unsupported_response_type", "only response_type=code is supported")
+		return
+	}
+	scope := q.Get("scope")
+	if !slices.Contains(strings.Fields(scope), "openid") {
+		fail("invalid_scope", "scope must include openid")
+		return
+	}
+	challenge, method := q.Get("code_challenge"), q.Get("code_challenge_method")
+	if challenge != "" && method == "" {
+		method = "plain"
+	}
+	if challenge != "" && method != "S256" && method != "plain" {
+		fail("invalid_request", "unsupported code_challenge_method")
+		return
+	}
+	if client.RequirePKCE && method != "S256" {
+		fail("invalid_request", "this client requires PKCE with code_challenge_method=S256")
+		return
+	}
+	audience, ok := audienceFor(client, requestedAudience(q))
+	if !ok {
+		fail("invalid_target", "the client may not request this audience")
+		return
+	}
+
+	var userID string
+	if r.Method == http.MethodPost {
+		userID = r.PostForm.Get("user")
+		if s.users[userID] == nil {
+			fail("access_denied", "unknown user")
+			return
+		}
+	} else if hint := q.Get("login_hint"); s.users[hint] != nil {
+		userID = hint
+	}
+	if userID == "" {
+		if slices.Contains(strings.Fields(q.Get("prompt")), "none") {
+			fail("login_required", "pick a user interactively or pass login_hint")
+			return
+		}
+		s.renderLogin(w, client, q)
+		return
+	}
+
+	now := s.now()
+	code := s.store.putCode(grant{
+		clientID:            client.ID,
+		userID:              userID,
+		scope:               scope,
+		audience:            audience,
+		nonce:               q.Get("nonce"),
+		redirectURI:         redirectURI,
+		codeChallenge:       challenge,
+		codeChallengeMethod: method,
+		authTime:            now,
+	}, now)
+	slog.Info("login", "client", client.ID, "user", userID)
+	respond(url.Values{"code": {code}})
+}
+
+// renderLogin writes the user picker. It escapes by hand instead of using
+// html/template, whose reflection keeps megabytes of dead code in the binary.
+func (s *server) renderLogin(w http.ResponseWriter, client *Client, q url.Values) {
+	esc := html.EscapeString
+	var b strings.Builder
+	b.WriteString("<main>\n  <h1>Sign in as …</h1>\n  <p>to <code>" + esc(client.ID) +
+		"</code>. This is a mock server: pick any user.</p>\n  <form method=\"post\">\n")
+	for k := range q {
+		if k != "user" {
+			b.WriteString(`    <input type="hidden" name="` + esc(k) + `" value="` + esc(q.Get(k)) + "\">\n")
+		}
+	}
+	b.WriteString("    <ul>\n")
+	for _, u := range s.cfg.Users {
+		name, detail := u.ID, u.ID
+		if n, ok := u.Claims["name"].(string); ok && n != "" {
+			name = n
+		}
+		if e, ok := u.Claims["email"].(string); ok && e != "" {
+			detail = e + " · " + u.ID
+		}
+		b.WriteString(`      <li><button type="submit" name="user" value="` + esc(u.ID) + "\">" +
+			`<span class="name">` + esc(name) + `</span><span class="detail">` + esc(detail) +
+			"</span></button></li>\n")
+	}
+	b.WriteString("    </ul>\n  </form>\n</main>")
+
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'")
+	w.Write([]byte(strings.Replace(loginHTML, "{{BODY}}", b.String(), 1)))
+}
+
+func (s *server) token(w http.ResponseWriter, r *http.Request) {
+	if err := r.ParseForm(); err != nil {
+		tokenError(w, http.StatusBadRequest, "invalid_request", "malformed form body")
+		return
+	}
+	client := s.authenticateClient(r)
+	if client == nil {
+		w.Header().Set("WWW-Authenticate", `Basic realm="idefix"`)
+		tokenError(w, http.StatusUnauthorized, "invalid_client", "unknown client or wrong secret")
+		return
+	}
+	f := r.PostForm
+	now := s.now()
+	switch f.Get("grant_type") {
+	case "authorization_code":
+		g, ok := s.store.takeCode(f.Get("code"), now)
+		if !ok || g.clientID != client.ID {
+			tokenError(w, http.StatusBadRequest, "invalid_grant", "code is invalid, expired or already used")
+			return
+		}
+		if uri := f.Get("redirect_uri"); uri != "" && uri != g.redirectURI {
+			tokenError(w, http.StatusBadRequest, "invalid_grant", "redirect_uri does not match the authorization request")
+			return
+		}
+		if !verifyPKCE(g, f.Get("code_verifier")) {
+			tokenError(w, http.StatusBadRequest, "invalid_grant", "code_verifier does not match code_challenge")
+			return
+		}
+		if !narrowAudience(&g, requestedAudience(f)) {
+			tokenError(w, http.StatusBadRequest, "invalid_target", "audience was not granted in the authorization request")
+			return
+		}
+		s.issueTokens(w, client, g, "")
+	case "refresh_token":
+		tok := f.Get("refresh_token")
+		g, ok := s.store.getRefresh(tok)
+		if !ok || g.clientID != client.ID {
+			tokenError(w, http.StatusBadRequest, "invalid_grant", "unknown refresh_token")
+			return
+		}
+		g.nonce = ""
+		if !narrowAudience(&g, requestedAudience(f)) {
+			tokenError(w, http.StatusBadRequest, "invalid_target", "audience was not granted to this refresh_token")
+			return
+		}
+		s.issueTokens(w, client, g, tok)
+	case "password":
+		// Resource owner password credentials (RFC 6749 4.3): deprecated for
+		// real providers, but the simplest way for tests to get a user token.
+		user := s.users[f.Get("username")]
+		if user == nil || (user.Password != "" &&
+			subtle.ConstantTimeCompare([]byte(user.Password), []byte(f.Get("password"))) != 1) {
+			tokenError(w, http.StatusBadRequest, "invalid_grant", "wrong username or password")
+			return
+		}
+		audience, ok := audienceFor(client, requestedAudience(f))
+		if !ok {
+			tokenError(w, http.StatusBadRequest, "invalid_target", "the client may not request this audience")
+			return
+		}
+		slog.Info("password grant", "client", client.ID, "user", user.ID)
+		s.issueTokens(w, client, grant{
+			clientID: client.ID,
+			userID:   user.ID,
+			scope:    f.Get("scope"),
+			audience: audience,
+			authTime: now,
+		}, "")
+	case "client_credentials":
+		if client.Secret == "" {
+			tokenError(w, http.StatusBadRequest, "unauthorized_client", "public clients cannot use client_credentials")
+			return
+		}
+		audience, ok := audienceFor(client, requestedAudience(f))
+		if !ok {
+			tokenError(w, http.StatusBadRequest, "invalid_target", "the client may not request this audience")
+			return
+		}
+		access, err := s.signer.sign(map[string]any{
+			"iss":       s.cfg.Issuer,
+			"sub":       client.ID,
+			"aud":       audClaim(audience),
+			"client_id": client.ID,
+			"scope":     f.Get("scope"),
+			"iat":       now.Unix(),
+			"exp":       now.Add(s.cfg.TokenTTL).Unix(),
+			"jti":       randomToken(),
+		})
+		if err != nil {
+			tokenError(w, http.StatusInternalServerError, "server_error", "could not sign token")
+			return
+		}
+		writeToken(w, map[string]any{
+			"access_token": access,
+			"token_type":   "Bearer",
+			"expires_in":   int(s.cfg.TokenTTL.Seconds()),
+		})
+	default:
+		tokenError(w, http.StatusBadRequest, "unsupported_grant_type",
+			"grant_type must be authorization_code, refresh_token, password or client_credentials")
+	}
+}
+
+// issueTokens answers a token request for a user grant. The ID token comes
+// only with the openid scope. An existing refresh token is kept, not rotated.
+func (s *server) issueTokens(w http.ResponseWriter, client *Client, g grant, refresh string) {
+	user := s.users[g.userID]
+	now := s.now()
+	exp := now.Add(s.cfg.TokenTTL)
+
+	accessToken, err := s.signer.sign(merge(s.claims.userClaims(user, g.scope), map[string]any{
+		"iss":       s.cfg.Issuer,
+		"sub":       user.ID,
+		"aud":       audClaim(g.audience),
+		"client_id": client.ID,
+		"scope":     g.scope,
+		"iat":       now.Unix(),
+		"exp":       exp.Unix(),
+		"jti":       randomToken(),
+	}))
+	if err != nil {
+		tokenError(w, http.StatusInternalServerError, "server_error", "could not sign token")
+		return
+	}
+	if refresh == "" {
+		refresh = s.store.putRefresh(g)
+	}
+	resp := map[string]any{
+		"access_token":  accessToken,
+		"token_type":    "Bearer",
+		"expires_in":    int(s.cfg.TokenTTL.Seconds()),
+		"refresh_token": refresh,
+		"scope":         g.scope,
+	}
+	if slices.Contains(strings.Fields(g.scope), "openid") {
+		id := merge(s.claims.userClaims(user, g.scope), map[string]any{
+			"iss":       s.cfg.Issuer,
+			"sub":       user.ID,
+			"aud":       client.ID,
+			"azp":       client.ID,
+			"iat":       now.Unix(),
+			"exp":       exp.Unix(),
+			"auth_time": g.authTime.Unix(),
+		})
+		if g.nonce != "" {
+			id["nonce"] = g.nonce
+		}
+		if resp["id_token"], err = s.signer.sign(id); err != nil {
+			tokenError(w, http.StatusInternalServerError, "server_error", "could not sign token")
+			return
+		}
+	}
+	writeToken(w, resp)
+}
+
+// requestedAudience reads RFC 8707 resource parameters and the audience
+// parameter many providers accept instead.
+func requestedAudience(form url.Values) []string {
+	out := slices.Clone(form["resource"])
+	for _, a := range form["audience"] {
+		out = append(out, strings.Fields(a)...)
+	}
+	return out
+}
+
+// audienceFor picks an access token's audience for a new grant.
+func audienceFor(c *Client, requested []string) ([]string, bool) {
+	if len(requested) == 0 {
+		if len(c.Audience) > 0 {
+			return c.Audience, true
+		}
+		return []string{c.ID}, true
+	}
+	for _, a := range requested {
+		if len(c.Audience) > 0 && !slices.Contains(c.Audience, a) {
+			return nil, false
+		}
+	}
+	return requested, true
+}
+
+// narrowAudience limits a grant's audience to the requested values, which it
+// must already include.
+func narrowAudience(g *grant, requested []string) bool {
+	if len(requested) == 0 {
+		return true
+	}
+	for _, a := range requested {
+		if !slices.Contains(g.audience, a) {
+			return false
+		}
+	}
+	g.audience = requested
+	return true
+}
+
+// audClaim writes a single audience as a string, as most tokens do.
+func audClaim(aud []string) any {
+	if len(aud) == 1 {
+		return aud[0]
+	}
+	return aud
+}
+
+func (s *server) authenticateClient(r *http.Request) *Client {
+	id, secret, basic := r.BasicAuth()
+	if basic {
+		// RFC 6749 2.3.1: Basic credentials are form-encoded first.
+		id, _ = url.QueryUnescape(id)
+		secret, _ = url.QueryUnescape(secret)
+	} else {
+		id, secret = r.PostForm.Get("client_id"), r.PostForm.Get("client_secret")
+	}
+	c, ok := s.clients[id]
+	if !ok {
+		return nil
+	}
+	if c.Secret != "" && subtle.ConstantTimeCompare([]byte(c.Secret), []byte(secret)) != 1 {
+		return nil
+	}
+	return c
+}
+
+func (s *server) userinfo(w http.ResponseWriter, r *http.Request) {
+	deny := func() {
+		w.Header().Set("WWW-Authenticate", `Bearer error="invalid_token"`)
+		http.Error(w, "invalid token", http.StatusUnauthorized)
+	}
+	auth := r.Header.Get("Authorization")
+	if len(auth) < 7 || !strings.EqualFold(auth[:7], "bearer ") {
+		deny()
+		return
+	}
+	claims, ok := s.accessClaims(auth[7:])
+	if !ok {
+		deny()
+		return
+	}
+	sub, _ := claims["sub"].(string)
+	scope, _ := claims["scope"].(string)
+	user := s.users[sub]
+	// A client_credentials token has the client as sub, not a user.
+	if user == nil || claims["client_id"] == sub {
+		deny()
+		return
+	}
+	writeJSON(w, http.StatusOK, merge(s.claims.userClaims(user, scope), map[string]any{"sub": user.ID}))
+}
+
+func (s *server) logout(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	target := q.Get("post_logout_redirect_uri")
+	if target == "" {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.Write([]byte("Signed out.\n"))
+		return
+	}
+	for _, c := range s.cfg.Clients {
+		if matchURI(c.PostLogoutRedirectURIs, target) {
+			v := url.Values{}
+			if st := q.Get("state"); st != "" {
+				v.Set("state", st)
+			}
+			redirect(w, r, target, v)
+			return
+		}
+	}
+	http.Error(w, "post_logout_redirect_uri is not registered for any client", http.StatusBadRequest)
+}
+
+func verifyPKCE(g grant, verifier string) bool {
+	switch g.codeChallengeMethod {
+	case "":
+		return true
+	case "plain":
+		return subtle.ConstantTimeCompare([]byte(verifier), []byte(g.codeChallenge)) == 1
+	case "S256":
+		sum := sha256.Sum256([]byte(verifier))
+		return subtle.ConstantTimeCompare([]byte(b64.EncodeToString(sum[:])), []byte(g.codeChallenge)) == 1
+	}
+	return false
+}
+
+func matchURI(allowed []string, uri string) bool {
+	return slices.Contains(allowed, "*") || slices.Contains(allowed, uri)
+}
+
+// redirect sends the browser to target with params added to its query.
+// Empty values are left out.
+func redirect(w http.ResponseWriter, r *http.Request, target string, params url.Values) {
+	u, err := url.Parse(target)
+	if err != nil {
+		http.Error(w, "invalid redirect target", http.StatusBadRequest)
+		return
+	}
+	q := u.Query()
+	for k, vs := range params {
+		if len(vs) > 0 && vs[0] != "" {
+			q.Set(k, vs[0])
+		}
+	}
+	u.RawQuery = q.Encode()
+	http.Redirect(w, r, u.String(), http.StatusFound)
+}
+
+// formPostScript submits the form_post page; the CSP allows it by its hash.
+const formPostScript = "document.forms[0].submit()"
+
+var formPostCSP = func() string {
+	sum := sha256.Sum256([]byte(formPostScript))
+	return "default-src 'none'; script-src 'sha256-" + base64.StdEncoding.EncodeToString(sum[:]) + "'"
+}()
+
+// formPost answers with response_mode=form_post (OAuth 2.0 Form Post
+// Response Mode): a page that posts params to target at once.
+func formPost(w http.ResponseWriter, target string, params url.Values) {
+	esc := html.EscapeString
+	var b strings.Builder
+	b.WriteString(`<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>Submitting…</title></head><body>` +
+		`<form method="post" action="` + esc(target) + `">`)
+	for k, vs := range params {
+		if len(vs) > 0 && vs[0] != "" {
+			b.WriteString(`<input type="hidden" name="` + esc(k) + `" value="` + esc(vs[0]) + `">`)
+		}
+	}
+	b.WriteString(`<noscript><button type="submit">Continue</button></noscript></form>` +
+		`<script>` + formPostScript + `</script></body></html>`)
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Content-Security-Policy", formPostCSP)
+	w.Write([]byte(b.String()))
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	json.NewEncoder(w).Encode(v)
+}
+
+func writeToken(w http.ResponseWriter, v any) {
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, v)
+}
+
+func tokenError(w http.ResponseWriter, status int, code, desc string) {
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, status, map[string]string{"error": code, "error_description": desc})
+}

@@ -1,0 +1,57 @@
+# Public base URL of the provider. A path is allowed (http://host/oidc);
+# all endpoints are then served below it.
+issuer: http://localhost:8080
+listen: ":8080"
+
+# PEM file with an RSA private key (PKCS#1 or PKCS#8). If it does not exist,
+# idefix generates a key and saves it there. Without this option a fresh key
+# is generated on every start, which invalidates tokens issued before.
+# signing_key_file: /data/key.pem
+
+token_ttl: 1h
+
+# Release a user's claims only for the scopes that cover them, as real
+# providers do: name etc. with "profile", email with "email" (OIDC Core 5.4).
+# Claims no scope covers, like groups below, are always released.
+# claims_by_scope: true
+# Add scopes or replace standard ones; setting this also turns the filter on.
+# scope_claims:
+#   groups: [groups]
+
+clients:
+  - id: my-app
+    secret: my-app-secret
+    redirect_uris:
+      - http://localhost:3000/callback
+    post_logout_redirect_uris:
+      - http://localhost:3000/
+  # No secret: a public client (SPA, CLI).
+  - id: my-spa
+    redirect_uris: ["*"]
+    post_logout_redirect_uris: ["*"]
+    # Reject authorization requests without PKCE (S256), as OAuth 2.1 asks.
+    require_pkce: true
+    # The access token's aud, a string or a list. Requests may narrow it with
+    # resource= (RFC 8707) or audience=. Without this option aud is the client
+    # ID and requests may ask for any audience.
+    audience: [api://orders]
+
+# id becomes the "sub" claim. The claims go into the ID token, the access
+# token and the userinfo response; see claims_by_scope above.
+users:
+  - id: alice
+    # Checked by the password grant; without it any password is accepted.
+    password: alice
+    claims:
+      name: Alice Admin
+      email: alice@example.com
+      email_verified: true
+      preferred_username: alice
+      groups: [admins, developers]
+  - id: bob
+    claims:
+      name: Bob Builder
+      email: bob@example.com
+      email_verified: true
+      preferred_username: bob
+      groups: [developers]
