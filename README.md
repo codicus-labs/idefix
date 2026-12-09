@@ -81,9 +81,13 @@ For an issuer with a path, the RFC 8414 document is also served at
 ## Behaviour
 
 - Only `response_type=code`, with `response_mode` `query` or `form_post`.
+  The authorization endpoint takes GET and POST.
 - PKCE (`S256`, `plain`) is checked when the authorization request sent a
   challenge; `require_pkce: true` makes `S256` mandatory for a client.
 - Authorization responses carry `iss` (RFC 9207).
+- Request objects (`request`, `request_uri`) and the `claims` parameter are
+  not supported: request objects are rejected with `request_not_supported` /
+  `request_uri_not_supported`, `claims` is ignored.
 - Clients with a `secret` authenticate with `client_secret_basic` or
   `client_secret_post`; clients without one are public.
 - Discovery, `/keys`, `/token`, `/userinfo`, `/introspect` and `/revoke`
@@ -94,14 +98,27 @@ For an issuer with a path, the RFC 8414 document is also served at
   `claims_by_scope` or `scope_claims` only those the granted scopes cover.
 - Any confidential client may introspect any token, as resource servers do.
   A client may revoke only its own tokens. Revoking a refresh token leaves
-  the access tokens issued with it valid until they expire.
+  the access tokens issued with it valid until they expire. Using a code a
+  second time fails and revokes the tokens its first use got.
 - Access tokens are RS256 JWTs, so APIs can verify them against `/keys`. Their
   `aud` is the client's `audience`, or its ID. A request can ask for a
-  narrower audience with `resource` (RFC 8707) or `audience`.
-- ID tokens are issued only for the `openid` scope.
-- `login_hint=<user id>` skips the picker, which suits automated tests.
-  `prompt=none` without it fails with `login_required`.
-- Codes and refresh tokens live in memory. Refresh tokens are not rotated.
+  narrower audience with `resource` (RFC 8707) or `audience`. `/userinfo`
+  takes the access token in the `Authorization` header or as `access_token`
+  in a form body.
+- ID tokens are issued only for the `openid` scope. When the request has
+  `acr_values`, the ID token's `acr` is the first of them.
+
+## Login and sessions
+
+- Every login shows the user picker, unless `login_hint=<user id>` names a
+  user: then idefix signs in as that user at once, which suits automated
+  tests.
+- A login sets a session cookie. Only `prompt=none` uses it: it signs in
+  silently as the session's user, or as the subject of an `id_token_hint`
+  idefix signed. Without either, or past `max_age`, it fails with
+  `login_required`. `/logout` ends the session.
+- Codes, refresh tokens and revocations live in memory. Refresh tokens are
+  not rotated.
 
 ## Tokens for tests
 
@@ -153,6 +170,19 @@ cd example && go run .                     # app on http://localhost:3000
 
 The app reads `OIDC_ISSUER`, `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET`, `APP_URL`
 and `LISTEN`; the defaults match the `my-app` client in `idefix.yaml`.
+
+## Testing
+
+| Layer | Where | Run |
+| --- | --- | --- |
+| Unit and handler tests | `internal/` | `go test ./...` |
+| End-to-end, headless: every flow through `go-oidc` and `x/oauth2`, against a running idefix | `e2e/` | `cd e2e && go test ./...` |
+| Browser: login clicks, `form_post` under its CSP, CORS from another origin | `e2e/browser/` | `cd e2e/browser && npm ci && npx playwright install chromium && npx playwright test` |
+
+The end-to-end tests build and run `cmd/idefix` by default. With
+`IDEFIX_E2E_IMAGE=<image>` they run a container image instead; CI does that
+with the release snapshot. The browser tests start idefix and the example app
+from source.
 
 ## Releasing
 

@@ -136,10 +136,6 @@ func TestCodeFlowWithPKCE(t *testing.T) {
 		t.Fatalf("id_token claims: %v", id)
 	}
 
-	if status, _ := postToken(t, ts, form, "app", "s3cret"); status != 400 {
-		t.Fatalf("code reuse: status %d", status)
-	}
-
 	req, _ := http.NewRequest("GET", ts.URL+"/oidc/userinfo", nil)
 	req.Header.Set("Authorization", "Bearer "+body["access_token"].(string))
 	res, err := http.DefaultClient.Do(req)
@@ -157,6 +153,20 @@ func TestCodeFlowWithPKCE(t *testing.T) {
 		"refresh_token": {body["refresh_token"].(string)}}, "app", "s3cret")
 	if status != 200 || refreshed["id_token"] == nil {
 		t.Fatalf("refresh: %d %v", status, refreshed)
+	}
+
+	// Using the code again fails and revokes what its first use got.
+	if status, _ := postToken(t, ts, form, "app", "s3cret"); status != 400 {
+		t.Fatalf("code reuse: status %d", status)
+	}
+	req, _ = http.NewRequest("GET", ts.URL+"/oidc/userinfo", nil)
+	req.Header.Set("Authorization", "Bearer "+body["access_token"].(string))
+	if res, err = http.DefaultClient.Do(req); err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != 401 {
+		t.Errorf("access token after code reuse: %d", res.StatusCode)
 	}
 }
 
@@ -464,5 +474,35 @@ scope_claims:
 	}
 	if c := claimsFor("openid email groups"); c["email"] == nil || c["groups"] == nil || c["name"] != nil {
 		t.Errorf("openid email groups: %v", c)
+	}
+}
+
+// The login page re-posts the authorization parameters; repeated ones such
+// as resource must not double up.
+func TestLoginPagePostsParametersOnce(t *testing.T) {
+	s, ts := newTestServer(t)
+	q := url.Values{"client_id": {"app"}, "response_type": {"code"}, "scope": {"openid"}, "resource": {"api://x"}}
+	res, err := http.Get(ts.URL + "/oidc/authorize?" + q.Encode())
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := io.ReadAll(res.Body)
+	res.Body.Close()
+	if !strings.Contains(string(raw), `action="/oidc/authorize"`) {
+		t.Fatalf("form must post to the path without query:\n%s", raw)
+	}
+	// What a browser sends: the page's hidden fields to the form's action.
+	q.Set("user", "alice")
+	loc := login(t, ts, q)
+	_, tok := postToken(t, ts, url.Values{"grant_type": {"authorization_code"}, "code": {loc.Query().Get("code")}}, "app", "s3cret")
+	claims, err := s.signer.Verify(tok["access_token"].(string), s.now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if claims["aud"] != "api://x" {
+		t.Errorf("aud = %v", claims["aud"])
+	}
+	if got := requestedAudience(url.Values{"resource": {"a", "a"}, "audience": {"a b"}}); len(got) != 2 {
+		t.Errorf("requestedAudience = %v", got)
 	}
 }

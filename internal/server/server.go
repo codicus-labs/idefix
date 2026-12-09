@@ -133,11 +133,14 @@ func (s *Server) discovery(w http.ResponseWriter, _ *http.Request) {
 		"grant_types_supported":                         []string{"authorization_code", "refresh_token", "client_credentials", "password"},
 		"subject_types_supported":                       []string{"public"},
 		"id_token_signing_alg_values_supported":         []string{"RS256"},
-		"scopes_supported":                              s.claims.supportedScopes(),
+		"scopes_supported":                              s.supportedScopes(),
 		"token_endpoint_auth_methods_supported":         []string{"client_secret_basic", "client_secret_post", "none"},
 		"introspection_endpoint_auth_methods_supported": []string{"client_secret_basic", "client_secret_post"},
 		"revocation_endpoint_auth_methods_supported":    []string{"client_secret_basic", "client_secret_post", "none"},
 		"code_challenge_methods_supported":              []string{"S256", "plain"},
+		"request_parameter_supported":                   false,
+		"request_uri_parameter_supported":               false,
+		"claims_parameter_supported":                    false,
 		"claims_supported":                              names,
 		// RFC 9207: authorization responses carry iss against mix-up attacks.
 		"authorization_response_iss_parameter_supported": true,
@@ -192,6 +195,15 @@ func (s *Server) authorize(w http.ResponseWriter, r *http.Request) {
 		fail("invalid_request", "response_mode must be query or form_post")
 		return
 	}
+	// OIDC Core 6: process request objects or reject them, never ignore them.
+	if q.Has("request") {
+		fail("request_not_supported", "request objects are not supported")
+		return
+	}
+	if q.Has("request_uri") {
+		fail("request_uri_not_supported", "request_uri is not supported")
+		return
+	}
 	if q.Get("response_type") != "code" {
 		fail("unsupported_response_type", "only response_type=code is supported")
 		return
@@ -219,36 +231,51 @@ func (s *Server) authorize(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Who signs in: the user picked on the login page (a POST with a user
+	// field; any other POST is an authorization request), the login_hint, or
+	// for prompt=none the session's user or id_token_hint's subject.
+	// Otherwise the login page asks.
+	now := s.now()
 	var userID string
-	if r.Method == http.MethodPost {
+	authTime := now
+	switch {
+	case r.Method == http.MethodPost && r.PostForm.Has("user"):
 		userID = r.PostForm.Get("user")
 		if s.users[userID] == nil {
 			fail("access_denied", "unknown user")
 			return
 		}
-	} else if hint := q.Get("login_hint"); s.users[hint] != nil {
-		userID = hint
-	}
-	if userID == "" {
-		if slices.Contains(strings.Fields(q.Get("prompt")), "none") {
-			fail("login_required", "pick a user interactively or pass login_hint")
+	case s.users[q.Get("login_hint")] != nil:
+		userID = q.Get("login_hint")
+	case slices.Contains(strings.Fields(q.Get("prompt")), "none"):
+		var ok bool
+		if userID, authTime, ok = s.silentUser(r, q, now); !ok {
+			fail("login_required", "nobody is signed in: pick a user first, or pass login_hint or id_token_hint")
 			return
 		}
-		s.renderLogin(w, client, q)
+	default:
+		s.renderLogin(w, r.URL.Path, client, q)
 		return
 	}
+	if authTime.Equal(now) {
+		s.setSession(w, userID, now)
+	}
+	var acr string
+	if values := strings.Fields(q.Get("acr_values")); len(values) > 0 {
+		acr = values[0]
+	}
 
-	now := s.now()
 	code := s.store.putCode(grant{
 		clientID:            client.ID,
 		userID:              userID,
 		scope:               scope,
 		audience:            audience,
+		acr:                 acr,
 		nonce:               q.Get("nonce"),
 		redirectURI:         redirectURI,
 		codeChallenge:       challenge,
 		codeChallengeMethod: method,
-		authTime:            now,
+		authTime:            authTime,
 	}, now)
 	slog.Info("login", "client", client.ID, "user", userID)
 	respond(url.Values{"code": {code}})
@@ -256,11 +283,13 @@ func (s *Server) authorize(w http.ResponseWriter, r *http.Request) {
 
 // renderLogin writes the user picker. It escapes by hand instead of using
 // html/template, whose reflection keeps megabytes of dead code in the binary.
-func (s *Server) renderLogin(w http.ResponseWriter, client *config.Client, q url.Values) {
+// The form posts to path without the query: its hidden fields carry the
+// parameters, which would otherwise arrive twice.
+func (s *Server) renderLogin(w http.ResponseWriter, path string, client *config.Client, q url.Values) {
 	esc := html.EscapeString
 	var b strings.Builder
 	b.WriteString("<main>\n  <h1>Sign in as …</h1>\n  <p>to <code>" + esc(client.ID) +
-		"</code>. This is a mock server: pick any user.</p>\n  <form method=\"post\">\n")
+		"</code>. This is a mock server: pick any user.</p>\n  <form method=\"post\" action=\"" + esc(path) + "\">\n")
 	for k := range q {
 		if k != "user" {
 			b.WriteString(`    <input type="hidden" name="` + esc(k) + `" value="` + esc(q.Get(k)) + "\">\n")
@@ -302,7 +331,17 @@ func (s *Server) token(w http.ResponseWriter, r *http.Request) {
 	now := s.now()
 	switch f.Get("grant_type") {
 	case "authorization_code":
-		g, ok := s.store.takeCode(f.Get("code"), now)
+		code := f.Get("code")
+		g, ok := s.store.takeCode(code, now)
+		if !ok {
+			// A code used twice may have been stolen: revoke what the first
+			// use got (RFC 6749 4.1.2).
+			if red, used := s.store.takeRedemption(code); used {
+				s.store.revoke(red.jti, red.expires, now)
+				s.store.deleteRefresh(red.refresh)
+				slog.Warn("code reused: revoked its tokens", "client", client.ID)
+			}
+		}
 		if !ok || g.clientID != client.ID {
 			tokenError(w, http.StatusBadRequest, "invalid_grant", "code is invalid, expired or already used")
 			return
@@ -319,7 +358,9 @@ func (s *Server) token(w http.ResponseWriter, r *http.Request) {
 			tokenError(w, http.StatusBadRequest, "invalid_target", "audience was not granted in the authorization request")
 			return
 		}
-		s.issueTokens(w, client, g, "")
+		if red, ok := s.issueTokens(w, client, g, ""); ok {
+			s.store.markRedeemed(code, red, now)
+		}
 	case "refresh_token":
 		tok := f.Get("refresh_token")
 		g, ok := s.store.getRefresh(tok)
@@ -390,12 +431,14 @@ func (s *Server) token(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// issueTokens answers a token request for a user grant. The ID token comes
-// only with the openid scope. An existing refresh token is kept, not rotated.
-func (s *Server) issueTokens(w http.ResponseWriter, client *config.Client, g grant, refresh string) {
+// issueTokens answers a token request for a user grant and returns what it
+// issued. The ID token comes only with the openid scope. An existing refresh
+// token is kept, not rotated.
+func (s *Server) issueTokens(w http.ResponseWriter, client *config.Client, g grant, refresh string) (redemption, bool) {
 	user := s.users[g.userID]
 	now := s.now()
 	exp := now.Add(s.cfg.TokenTTL)
+	jti := randomToken()
 
 	accessToken, err := s.signer.Sign(merge(s.claims.userClaims(user, g.scope), map[string]any{
 		"iss":       s.cfg.Issuer,
@@ -405,11 +448,11 @@ func (s *Server) issueTokens(w http.ResponseWriter, client *config.Client, g gra
 		"scope":     g.scope,
 		"iat":       now.Unix(),
 		"exp":       exp.Unix(),
-		"jti":       randomToken(),
+		"jti":       jti,
 	}))
 	if err != nil {
 		tokenError(w, http.StatusInternalServerError, "server_error", "could not sign token")
-		return
+		return redemption{}, false
 	}
 	if refresh == "" {
 		refresh = s.store.putRefresh(g)
@@ -434,20 +477,35 @@ func (s *Server) issueTokens(w http.ResponseWriter, client *config.Client, g gra
 		if g.nonce != "" {
 			id["nonce"] = g.nonce
 		}
+		// The requested acr is echoed: a mock has no authentication levels.
+		if g.acr != "" {
+			id["acr"] = g.acr
+		}
 		if resp["id_token"], err = s.signer.Sign(id); err != nil {
 			tokenError(w, http.StatusInternalServerError, "server_error", "could not sign token")
-			return
+			return redemption{}, false
 		}
 	}
 	writeToken(w, resp)
+	return redemption{jti: jti, refresh: refresh, expires: exp}, true
 }
 
 // requestedAudience reads RFC 8707 resource parameters and the audience
 // parameter many providers accept instead.
 func requestedAudience(form url.Values) []string {
-	out := slices.Clone(form["resource"])
+	var out []string
+	add := func(a string) {
+		if !slices.Contains(out, a) {
+			out = append(out, a)
+		}
+	}
+	for _, r := range form["resource"] {
+		add(r)
+	}
 	for _, a := range form["audience"] {
-		out = append(out, strings.Fields(a)...)
+		for _, f := range strings.Fields(a) {
+			add(f)
+		}
 	}
 	return out
 }
@@ -515,12 +573,19 @@ func (s *Server) userinfo(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("WWW-Authenticate", `Bearer error="invalid_token"`)
 		http.Error(w, "invalid token", http.StatusUnauthorized)
 	}
-	auth := r.Header.Get("Authorization")
-	if len(auth) < 7 || !strings.EqualFold(auth[:7], "bearer ") {
+	// RFC 6750: in the Authorization header, or as access_token in a form
+	// body.
+	var token string
+	if auth := r.Header.Get("Authorization"); len(auth) > 7 && strings.EqualFold(auth[:7], "bearer ") {
+		token = auth[7:]
+	} else if r.Method == http.MethodPost && r.ParseForm() == nil {
+		token = r.PostForm.Get("access_token")
+	}
+	if token == "" {
 		deny()
 		return
 	}
-	claims, ok := s.accessClaims(auth[7:])
+	claims, ok := s.accessClaims(token)
 	if !ok {
 		deny()
 		return
@@ -537,6 +602,7 @@ func (s *Server) userinfo(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
+	s.clearSession(w)
 	q := r.URL.Query()
 	target := q.Get("post_logout_redirect_uri")
 	if target == "" {

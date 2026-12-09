@@ -15,6 +15,7 @@ type grant struct {
 	userID              string
 	scope               string
 	audience            []string
+	acr                 string
 	nonce               string
 	redirectURI         string
 	codeChallenge       string
@@ -31,10 +32,25 @@ type store struct {
 	refresh map[string]grant
 	// revoked maps the jti of a revoked access token to its expiry.
 	revoked map[string]time.Time
+	// redeemed remembers the tokens a code was exchanged for, so that a
+	// second use of the code can revoke them (RFC 6749 4.1.2).
+	redeemed map[string]redemption
+}
+
+// redemption is what a code was exchanged for.
+type redemption struct {
+	jti     string
+	refresh string
+	expires time.Time
 }
 
 func newStore() *store {
-	return &store{codes: map[string]grant{}, refresh: map[string]grant{}, revoked: map[string]time.Time{}}
+	return &store{
+		codes:    map[string]grant{},
+		refresh:  map[string]grant{},
+		revoked:  map[string]time.Time{},
+		redeemed: map[string]redemption{},
+	}
 }
 
 func (s *store) putCode(g grant, now time.Time) string {
@@ -61,6 +77,29 @@ func (s *store) takeCode(code string, now time.Time) (grant, bool) {
 		return grant{}, false
 	}
 	return g, true
+}
+
+// markRedeemed records the tokens a code was exchanged for, until the
+// access token expires.
+func (s *store) markRedeemed(code string, r redemption, now time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for c, old := range s.redeemed {
+		if now.After(old.expires) {
+			delete(s.redeemed, c)
+		}
+	}
+	s.redeemed[code] = r
+}
+
+// takeRedemption returns and forgets what a code was exchanged for, if it
+// was.
+func (s *store) takeRedemption(code string) (redemption, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	r, ok := s.redeemed[code]
+	delete(s.redeemed, code)
+	return r, ok
 }
 
 func (s *store) putRefresh(g grant) string {

@@ -57,12 +57,25 @@ func (f *claimFilter) userClaims(u *config.User, scope string) map[string]any {
 	return out
 }
 
-// supportedScopes lists the scopes discovery advertises.
-func (f *claimFilter) supportedScopes() []string {
-	if f == nil {
-		return []string{"openid", "profile", "email", "groups", "offline_access"}
+// supportedScopes lists the scopes discovery advertises: the standard ones
+// and those scope_claims adds. Without a scope filter, groups joins them when
+// a user has that claim.
+func (s *Server) supportedScopes() []string {
+	scopes := []string{"openid", "offline_access"}
+	if s.claims != nil {
+		return append(scopes, s.claims.scopes...)
 	}
-	return append([]string{"openid", "offline_access"}, f.scopes...)
+	for scope := range config.StandardScopeClaims {
+		scopes = append(scopes, scope)
+	}
+	for _, u := range s.cfg.Users {
+		if _, ok := u.Claims["groups"]; ok {
+			scopes = append(scopes, "groups")
+			break
+		}
+	}
+	sort.Strings(scopes[2:])
+	return scopes
 }
 
 // merge returns claims with base laid over them, so base wins on conflicts.

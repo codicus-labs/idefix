@@ -123,6 +123,20 @@ func (s *Signer) Sign(claims map[string]any) (string, error) {
 // Verify checks the signature and expiry of a token this signer issued and
 // returns its claims.
 func (s *Signer) Verify(token string, now time.Time) (map[string]any, error) {
+	claims, err := s.VerifySignature(token)
+	if err != nil {
+		return nil, err
+	}
+	exp, ok := claims["exp"].(float64)
+	if !ok || now.Unix() >= int64(exp) {
+		return nil, errors.New("token expired")
+	}
+	return claims, nil
+}
+
+// VerifySignature checks only that this signer issued the token and returns
+// its claims, expired or not, as an id_token_hint needs.
+func (s *Signer) VerifySignature(token string) (map[string]any, error) {
 	parts := strings.Split(token, ".")
 	if len(parts) != 3 {
 		return nil, errors.New("malformed token")
@@ -142,10 +156,6 @@ func (s *Signer) Verify(token string, now time.Time) (map[string]any, error) {
 	var claims map[string]any
 	if err := json.Unmarshal(payload, &claims); err != nil {
 		return nil, errors.New("malformed payload")
-	}
-	exp, ok := claims["exp"].(float64)
-	if !ok || now.Unix() >= int64(exp) {
-		return nil, errors.New("token expired")
 	}
 	return claims, nil
 }
