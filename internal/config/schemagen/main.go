@@ -54,7 +54,15 @@ func generate() ([]byte, error) {
 	property(s, "scope_claims").Examples = []any{map[string]any{"groups": []string{"groups"}}}
 	property(s.Definitions["Client"], "redirect_uris").Examples = []any{[]string{"http://localhost:3000/callback"}, []string{"*"}}
 	property(s.Definitions["Client"], "audience").Examples = []any{"api://orders", []string{"api://orders", "api://billing"}}
+	// Before the claims are described: a claim set from a variable is a
+	// string, so a typed claim must not take a placeholder.
+	allowPlaceholders(s)
 	describeClaims(property(s.Definitions["User"], "claims"))
+	s.Definitions["Placeholder"] = &jsonschema.Schema{
+		Type:        "string",
+		Pattern:     `\$\{[A-Za-z_][A-Za-z0-9_]*(:-[^}\n]*)?\}`,
+		Description: "A string with ${NAME} or ${NAME:-default}, which idefix replaces with environment variables before it checks the value",
+	}
 	tidy(s)
 
 	data, err := json.MarshalIndent(s, "", "  ")
@@ -137,6 +145,34 @@ func describeClaims(claims *jsonschema.Schema) {
 		reserved[i] = c
 	}
 	claims.PropertyNames = &jsonschema.Schema{Not: &jsonschema.Schema{Enum: reserved}}
+}
+
+// allowPlaceholders lets every option with a type other than string, which
+// idefix reads from an expanded value, or a string with a pattern or
+// format, also be a string with a placeholder: the editor sees the config
+// before idefix expands it.
+func allowPlaceholders(s *jsonschema.Schema) {
+	if s == nil {
+		return
+	}
+	if s.Properties != nil {
+		for _, p := range s.Properties.FromOldest() {
+			allowPlaceholders(p)
+		}
+	}
+	for _, d := range s.Definitions {
+		allowPlaceholders(d)
+	}
+	allowPlaceholders(s.Items)
+	switch {
+	case s.Type == "boolean" || s.Type == "integer" || s.Type == "number":
+	case s.Type == "string" && (s.Pattern != "" || s.Format != ""):
+	default:
+		return
+	}
+	literal := &jsonschema.Schema{Type: s.Type, Pattern: s.Pattern, Format: s.Format}
+	s.Type, s.Pattern, s.Format = "", "", ""
+	s.AnyOf = []*jsonschema.Schema{literal, {Ref: "#/$defs/Placeholder"}}
 }
 
 // tidy turns wrapped doc comments into one-line descriptions without a final

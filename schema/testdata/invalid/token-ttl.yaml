@@ -1,0 +1,4 @@
+# Without a placeholder, a value must still match its option.
+token_ttl: 15 minutes
+clients: [{id: app, redirect_uris: ["*"]}]
+users: [{id: alice}]

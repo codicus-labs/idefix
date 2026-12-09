@@ -1,0 +1,3 @@
+# A string without a placeholder is no boolean.
+clients: [{id: app, redirect_uris: ["*"], require_pkce: "true"}]
+users: [{id: alice}]

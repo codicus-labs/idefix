@@ -16,7 +16,7 @@ users: [{id: u, claims: {sub: other}}]
 }
 
 func TestExampleConfigParses(t *testing.T) {
-	if _, err := Load("../../idefix.yaml"); err != nil {
+	if _, err := Load("../../idefix.yaml", env(nil)); err != nil {
 		t.Fatal(err)
 	}
 }

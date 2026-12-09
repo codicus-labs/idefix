@@ -1,9 +1,27 @@
 # yaml-language-server: $schema=https://raw.githubusercontent.com/codicus-labs/idefix/main/schema/idefix.schema.json
 
+# Environment variables: in a value, ${NAME} is replaced by the variable,
+# which must be set; ${NAME:-default} uses the default if it is unset or
+# empty; $$ is a literal $. The value is taken as a string, never as YAML.
+# Quote a placeholder inside [...] or {...}. IDEFIX_ISSUER, IDEFIX_LISTEN
+# and IDEFIX_BACKCHANNEL_URL override the options of the same name; see
+# README.
+#
+# Anchors (&), aliases (*), merge keys (<<) and tags on keys are not
+# supported: write every value out where it applies.
+
 # Public base URL of the provider. A path is allowed (http://host/oidc);
 # all endpoints are then served below it.
 issuer: http://localhost:8080
 listen: ":8080"
+
+# Base URL under which servers reach idefix, if not the issuer's: scheme,
+# host and port only. Discovery then lists token, userinfo, jwks_uri,
+# introspection and revocation at this base plus the issuer's path; issuer,
+# iss in tokens, /authorize and /logout stay. "dynamic" uses the origin each
+# discovery request came in through, from its Host header. For confidential
+# server clients only, not SPAs, whose browser cannot reach these URLs.
+# backchannel_url: http://127.0.0.1:4398
 
 # PEM file with an RSA private key (PKCS#1 or PKCS#8). If it does not exist,
 # idefix generates a key and saves it there. Without this option a fresh key

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/cookiejar"
 	"net/url"
@@ -784,5 +785,170 @@ func TestDefaultScopesSupported(t *testing.T) {
 		if !slices.Contains(scopes, any(want)) {
 			t.Errorf("scopes_supported %v lacks %s", scopes, want)
 		}
+	}
+}
+
+func TestConfigFromEnvironment(t *testing.T) {
+	t.Parallel()
+	// No file: the config is in IDEFIX_CONFIG_YAML, with variables in it,
+	// and the issuer and listen address come from their own variables.
+	in := startWith(t, `
+issuer: http://overridden.invalid
+listen: ":1"
+clients:
+  - id: web
+    secret: ${E2E_WEB_SECRET}
+    redirect_uris: ["${E2E_REDIRECT:-`+redirectURI+`}"]
+users:
+  - id: alice
+    password: pa$$word
+`, options{
+		configInEnv: true,
+		env:         []string{"E2E_WEB_SECRET=from-env", "IDEFIX_ISSUER={{ISSUER}}", "IDEFIX_LISTEN={{LISTEN}}"},
+	})
+	c := newClient(t, in, "web", "from-env")
+	if iss := issuerOf(t, c.provider); iss != in.URL {
+		t.Errorf("issuer %q, want %q", iss, in.URL)
+	}
+	tok, err := c.oauth.PasswordCredentialsToken(context.Background(), "alice", "pa$word")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.verifyID(t, tok)
+}
+
+func TestMissingVariableFailsStart(t *testing.T) {
+	t.Parallel()
+	code, out := runOnce(t, `
+issuer: ${E2E_SURELY_UNSET_VARIABLE}
+clients: [{id: web, redirect_uris: ["*"]}]
+users: [{id: alice}]
+`)
+	if code == 0 || !strings.Contains(out, "environment variable E2E_SURELY_UNSET_VARIABLE is not set") {
+		t.Errorf("exit %d, output:\n%s", code, out)
+	}
+}
+
+func TestYAMLLookingSecrets(t *testing.T) {
+	t.Parallel()
+	// Each value is the secret of client cN and the password of user uN.
+	// Pasted into YAML they would turn into null, a bool, a list, a
+	// comment or more lines; substituted they must stay these strings.
+	values := []string{"null", "~", "true", `"quoted"`, "it's", "a: b", "- x", "#hash", "two\nlines",
+		"line\n- injected: true", "${E2E_NOT_EXPANDED}", "a$$b"}
+	var clients, users strings.Builder
+	var env []string
+	for i, v := range values {
+		fmt.Fprintf(&clients, "  - id: c%d\n    secret: ${E2E_V%d}\n    redirect_uris: [%s]\n", i, i, redirectURI)
+		fmt.Fprintf(&users, "  - id: u%d\n    password: \"${E2E_V%d}\"\n", i, i)
+		env = append(env, fmt.Sprintf("E2E_V%d=%s", i, v))
+	}
+	in := startWith(t, `
+# A comment may mention ${E2E_UNSET_IN_COMMENT}.
+issuer: "{{ISSUER}}"
+listen: "{{LISTEN}}"
+clients:
+`+clients.String()+`users:
+`+users.String(), options{env: env})
+
+	for i, v := range values {
+		c, u := fmt.Sprintf("c%d", i), fmt.Sprintf("u%d", i)
+		for _, basic := range []bool{false, true} {
+			if code := passwordGrant(t, in, c, v, u, v, basic); code != http.StatusOK {
+				t.Errorf("%q (basic %v): status %d", v, basic, code)
+			}
+		}
+		// The client is not public and the password is checked.
+		if code := passwordGrant(t, in, c, "", u, v, false); code != http.StatusUnauthorized {
+			t.Errorf("%q: no secret: status %d", v, code)
+		}
+		if code := passwordGrant(t, in, c, v, u, "", false); code != http.StatusBadRequest {
+			t.Errorf("%q: no password: status %d", v, code)
+		}
+	}
+}
+
+// passwordGrant logs user in by the password grant as client, with the
+// secret in the form or by Basic auth, and returns the status.
+func passwordGrant(t *testing.T, in *instance, client, secret, user, password string, basic bool) int {
+	t.Helper()
+	form := url.Values{"grant_type": {"password"}, "username": {user}, "password": {password}, "scope": {"openid"}}
+	if !basic {
+		form.Set("client_id", client)
+		form.Set("client_secret", secret)
+	}
+	req, _ := http.NewRequest("POST", in.URL+"/token", strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	if basic {
+		req.SetBasicAuth(client, secret)
+	}
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	return res.StatusCode
+}
+
+// Anchors, aliases, merge keys and tagged keys stop the start, so a value
+// can never set an option other than the one it is written under.
+func TestRejectsAnchorsAliasesMerges(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct{ name, config, want string }{
+		{"alias of a bool anchor as secret", `
+claims_by_scope: &flag ${E2E_FLAG}
+clients: [{id: app, secret: *flag, redirect_uris: ["*"]}]
+users: [{id: alice}]
+`, "line 2: anchors (&) and aliases (*) are not supported"},
+		{"inline merge", `
+clients:
+  - <<: {secret: "${E2E_FLAG}", redirect_uris: ["*"]}
+    id: app
+users: [{id: alice}]
+`, "line 3: merge keys (<<) are not supported"},
+		{"list merge", `
+clients:
+  - <<: [{secret: x}, {redirect_uris: ["*"]}]
+    id: app
+users: [{id: alice}]
+`, "line 3: merge keys (<<) are not supported"},
+		{"binary key", `
+clients:
+  - id: app
+    redirect_uris: ["*"]
+    !!binary YXVkaWVuY2U=: api://orders
+users: [{id: alice}]
+`, "line 5: a key must be a plain string, without a tag"},
+		// The second document would be ignored, anchor and all.
+		{"second document", `
+clients: [{id: app, redirect_uris: ["*"]}]
+users: [{id: alice}]
+---
+clients: [&app {id: other, redirect_uris: ["*"]}]
+`, "line 4: a config must be a single YAML document"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			code, out := runOnce(t, "listen: 127.0.0.1:1\n"+strings.TrimPrefix(tc.config, "\n"), "E2E_FLAG=null")
+			if code == 0 || !strings.Contains(out, tc.want) {
+				t.Errorf("exit %d, want an error containing %q, output:\n%s", code, tc.want, out)
+			}
+		})
+	}
+}
+
+func TestHealthcheck(t *testing.T) {
+	t.Parallel()
+	in := start(t, standardConfig)
+	if code, out := in.healthcheck(); code != 0 {
+		t.Fatalf("exit %d: %s", code, out)
+	}
+	if binary == "" {
+		in.dockerHealth()
+		return
+	}
+	in.stop()
+	if code, out := in.healthcheck(); code != 1 || !strings.Contains(out, "unhealthy") {
+		t.Errorf("stopped: exit %d: %s", code, out)
 	}
 }

@@ -1,0 +1,21 @@
+# Options with a type or a pattern also take a string with a ${…}
+# placeholder, as idefix replaces it before it checks the value.
+issuer: ${PUBLIC_URL:-http://localhost:8080}/oidc
+backchannel_url: ${BACKCHANNEL_URL:-dynamic}
+token_ttl: ${TOKEN_TTL:-15m}
+claims_by_scope: ${CLAIMS_BY_SCOPE}
+clients:
+  - id: ${CLIENT_ID:-app}
+    secret: ${CLIENT_SECRET}
+    redirect_uris: ["${APP_URL}/callback"]
+    audience: ${AUDIENCE}
+    require_pkce: ${REQUIRE_PKCE:-true}
+users:
+  - id: alice
+    password: pa$$word
+    claims:
+      email: ${ALICE_EMAIL:-alice@example.com}
+      # A claim set from a variable is a string, so typed claims are
+      # written out.
+      email_verified: true
+      updated_at: 0

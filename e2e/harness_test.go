@@ -59,6 +59,7 @@ type instance struct {
 
 	t       *testing.T
 	port    int
+	opts    options
 	config  string
 	dataDir string // binary mode: holds the signing key
 	volume  string // image mode: Docker volume mounted at /data
@@ -67,11 +68,28 @@ type instance struct {
 	logs    *syncBuffer
 }
 
+// options change how start runs idefix.
+type options struct {
+	// env are NAME=value pairs for idefix's environment. Values may use
+	// the same placeholders as the config.
+	env []string
+	// configInEnv passes the config in IDEFIX_CONFIG_YAML instead of a file.
+	configInEnv bool
+	// path is the issuer's path, below which /healthz is.
+	path string
+}
+
 // start runs idefix with a config. The config may use {{ISSUER}}, {{LISTEN}}
 // and {{DATA}}, a directory that survives restart.
 func start(t *testing.T, config string) *instance {
 	t.Helper()
-	in := &instance{t: t, port: freePort(t), logs: &syncBuffer{}}
+	return startWith(t, config, options{})
+}
+
+// startWith is start with options.
+func startWith(t *testing.T, config string, opts options) *instance {
+	t.Helper()
+	in := &instance{t: t, port: freePort(t), logs: &syncBuffer{}, opts: opts}
 	in.URL = fmt.Sprintf("http://127.0.0.1:%d", in.port)
 	listen, data := fmt.Sprintf("127.0.0.1:%d", in.port), ""
 	if binary != "" {
@@ -82,7 +100,14 @@ func start(t *testing.T, config string) *instance {
 		in.volume = in.name
 		listen, data = ":8080", "/data"
 	}
-	config = strings.NewReplacer("{{ISSUER}}", in.URL, "{{LISTEN}}", listen, "{{DATA}}", data).Replace(config)
+	placeholders := strings.NewReplacer("{{ISSUER}}", in.URL, "{{LISTEN}}", listen, "{{DATA}}", data)
+	config = placeholders.Replace(config)
+	for i, e := range in.opts.env {
+		in.opts.env[i] = placeholders.Replace(e)
+	}
+	if in.opts.configInEnv {
+		in.opts.env = append(in.opts.env, "IDEFIX_CONFIG_YAML="+config)
+	}
 	in.config = filepath.Join(t.TempDir(), "config.yaml")
 	if err := os.WriteFile(in.config, []byte(config), 0o644); err != nil {
 		t.Fatal(err)
@@ -103,14 +128,25 @@ func start(t *testing.T, config string) *instance {
 func (in *instance) run() {
 	in.t.Helper()
 	if binary != "" {
-		in.cmd = exec.Command(binary, "-config", in.config)
+		in.cmd = exec.Command(binary)
+		if !in.opts.configInEnv {
+			in.cmd.Args = append(in.cmd.Args, "-config", in.config)
+		}
 	} else {
-		in.cmd = exec.Command("docker", "run", "--rm", "--name", in.name,
+		args := []string{"run", "--rm", "--name", in.name,
 			"-p", fmt.Sprintf("127.0.0.1:%d:8080", in.port),
-			"-v", in.config+":/etc/idefix/config.yaml:ro",
-			"-v", in.volume+":/data",
-			os.Getenv("IDEFIX_E2E_IMAGE"))
+			"-v", in.volume + ":/data"}
+		if !in.opts.configInEnv {
+			args = append(args, "-v", in.config+":/etc/idefix/config.yaml:ro")
+		}
+		// -e NAME takes the value from docker's own environment.
+		for _, e := range in.opts.env {
+			name, _, _ := strings.Cut(e, "=")
+			args = append(args, "-e", name)
+		}
+		in.cmd = exec.Command("docker", append(args, os.Getenv("IDEFIX_E2E_IMAGE"))...)
 	}
+	in.cmd.Env = childEnv(in.opts.env)
 	in.cmd.Stdout, in.cmd.Stderr = in.logs, in.logs
 	if err := in.cmd.Start(); err != nil {
 		in.t.Fatal(err)
@@ -120,7 +156,7 @@ func (in *instance) run() {
 	probe := &http.Client{Timeout: time.Second}
 	deadline := time.Now().Add(20 * time.Second)
 	for time.Now().Before(deadline) {
-		res, err := probe.Get(in.URL + "/healthz")
+		res, err := probe.Get(in.URL + in.opts.path + "/healthz")
 		if err == nil {
 			res.Body.Close()
 			if res.StatusCode == http.StatusOK {
@@ -152,6 +188,51 @@ func (in *instance) stop() {
 	in.cmd = nil
 }
 
+// healthcheck runs "idefix healthcheck" with the instance's config and
+// environment, in the container in image mode, and returns its exit code
+// and output.
+func (in *instance) healthcheck() (int, string) {
+	in.t.Helper()
+	var cmd *exec.Cmd
+	if binary != "" {
+		cmd = exec.Command(binary, "healthcheck")
+		if !in.opts.configInEnv {
+			cmd.Args = append(cmd.Args, "-config", in.config)
+		}
+		cmd.Env = childEnv(in.opts.env)
+	} else {
+		cmd = exec.Command("docker", "exec", in.name, "/idefix", "healthcheck")
+	}
+	out, err := cmd.CombinedOutput()
+	if exit, ok := err.(*exec.ExitError); ok {
+		return exit.ExitCode(), string(out)
+	} else if err != nil {
+		in.t.Fatal(err)
+	}
+	return 0, string(out)
+}
+
+// dockerHealth waits until Docker reports the container healthy, or fails.
+// Only for image mode.
+func (in *instance) dockerHealth() {
+	in.t.Helper()
+	var status string
+	for deadline := time.Now().Add(30 * time.Second); time.Now().Before(deadline); time.Sleep(250 * time.Millisecond) {
+		out, err := exec.Command("docker", "inspect", "--format", "{{if .State.Health}}{{.State.Health.Status}}{{end}}", in.name).Output()
+		if err != nil {
+			in.t.Fatal(err)
+		}
+		status = strings.TrimSpace(string(out))
+		if status == "healthy" {
+			return
+		}
+		if status == "" {
+			in.t.Fatal("image has no HEALTHCHECK")
+		}
+	}
+	in.t.Fatalf("container is %q, not healthy", status)
+}
+
 // restart stops idefix and starts it again with the same config and data.
 func (in *instance) restart() {
 	in.t.Helper()
@@ -159,9 +240,9 @@ func (in *instance) restart() {
 	in.run()
 }
 
-// runOnce runs idefix with a config that should make it exit, and returns
-// its exit code and output.
-func runOnce(t *testing.T, config string) (int, string) {
+// runOnce runs idefix with a config that should make it exit, and with env,
+// NAME=value pairs for its environment. It returns its exit code and output.
+func runOnce(t *testing.T, config string, env ...string) (int, string) {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "config.yaml")
 	if err := os.WriteFile(path, []byte(config), 0o644); err != nil {
@@ -171,11 +252,18 @@ func runOnce(t *testing.T, config string) (int, string) {
 	if binary != "" {
 		cmd = exec.Command(binary, "-config", path)
 	} else {
-		cmd = exec.Command("docker", "run", "--rm", "-v", path+":/etc/idefix/config.yaml:ro", os.Getenv("IDEFIX_E2E_IMAGE"))
+		args := []string{"run", "--rm", "-v", path + ":/etc/idefix/config.yaml:ro"}
+		// -e NAME takes the value from docker's own environment.
+		for _, e := range env {
+			name, _, _ := strings.Cut(e, "=")
+			args = append(args, "-e", name)
+		}
+		cmd = exec.Command("docker", append(args, os.Getenv("IDEFIX_E2E_IMAGE"))...)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	cmd = exec.CommandContext(ctx, cmd.Args[0], cmd.Args[1:]...)
+	cmd.Env = childEnv(env)
 	out, err := cmd.CombinedOutput()
 	if ctx.Err() != nil {
 		t.Fatalf("idefix did not exit:\n%s", out)
@@ -187,6 +275,21 @@ func runOnce(t *testing.T, config string) (int, string) {
 		t.Fatal(err)
 	}
 	return code, string(out)
+}
+
+// childEnv is the environment for idefix or docker: this process's, without
+// idefix's own variables and the tests' E2E_ ones, so the caller's shell
+// cannot change a test, plus extra.
+func childEnv(extra []string) []string {
+	var env []string
+	for _, e := range os.Environ() {
+		name, _, _ := strings.Cut(e, "=")
+		if strings.HasPrefix(name, "E2E_") || strings.HasPrefix(name, "IDEFIX_") && name != "IDEFIX_E2E_IMAGE" {
+			continue
+		}
+		env = append(env, e)
+	}
+	return append(env, extra...)
 }
 
 func freePort(t *testing.T) int {

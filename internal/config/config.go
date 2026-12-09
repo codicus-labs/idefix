@@ -5,8 +5,10 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
+	"reflect"
 	"strings"
 	"time"
 
@@ -17,11 +19,19 @@ import (
 
 // Config is the whole config file of idefix, a mock OpenID Connect provider.
 type Config struct {
-	// Public base URL of the provider. A path is allowed (http://host/oidc);
-	// all endpoints are then served below it.
+	// Public base URL of the provider. A path is allowed (http://host/oidc),
+	// without empty, . or .. segments; all endpoints are then served below
+	// it.
 	Issuer string `yaml:"issuer" jsonschema:"format=uri,pattern=^https?://[^?#]+$,default=http://localhost:8080"`
 	// Address the HTTP server listens on.
 	Listen string `yaml:"listen" jsonschema:"default=:8080,example=:8080,example=127.0.0.1:8080"`
+	// Base URL under which servers reach the provider, if not the issuer's:
+	// scheme://host[:port], without a path, or "dynamic" for the origin
+	// each discovery request came in through. Discovery then lists the
+	// endpoints only servers call (token, userinfo, jwks_uri, introspection,
+	// revocation) at this base plus the issuer's path; the browser endpoints
+	// and the issuer stay. Suits confidential server clients only, not SPAs.
+	BackchannelURL string `yaml:"backchannel_url" jsonschema:"pattern=^(https?://[^/?#@]+/?|dynamic)$,example=http://127.0.0.1:4398,example=http://idefix:8080,example=dynamic"`
 	// PEM file with an RSA private key (PKCS#1 or PKCS#8). If it does not
 	// exist, idefix generates a key and saves it there. Without this option
 	// every start generates a new key, which invalidates earlier tokens.
@@ -106,40 +116,199 @@ var StandardScopeClaims = map[string][]string{
 	"phone":   {"phone_number", "phone_number_verified"},
 }
 
-// Load reads and checks the config file at path.
-func Load(path string) (*Config, error) {
-	data, err := os.ReadFile(path)
+// Load reads the config the idefix command runs with and checks it.
+//
+// The first of these is the config: the file at path (the -config flag)
+// if path is not empty, the content of IDEFIX_CONFIG_YAML, the file named
+// by IDEFIX_CONFIG, the file idefix.yaml. ${NAME} and ${NAME:-default} in
+// it are replaced by environment variables before it is parsed. Then
+// IDEFIX_ISSUER, IDEFIX_LISTEN and IDEFIX_BACKCHANNEL_URL override the
+// options of the same name. Empty variables count as not set.
+func Load(path string, env Env) (*Config, error) {
+	data, source, err := read(path, env)
 	if err != nil {
 		return nil, err
 	}
-	return Parse(data)
+	cfg, err := decode(data, env)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", source, err)
+	}
+	for _, o := range []struct {
+		name  string
+		field *string
+		check func(string) (string, error)
+	}{
+		{EnvIssuer, &cfg.Issuer, checkIssuer},
+		{EnvListen, &cfg.Listen, nil},
+		{EnvBackchannelURL, &cfg.BackchannelURL, checkBackchannelURL},
+	} {
+		v, _ := env(o.name)
+		if v == "" {
+			continue
+		}
+		if o.check != nil {
+			if _, err := o.check(v); err != nil {
+				return nil, fmt.Errorf("%s: %w", o.name, err)
+			}
+		}
+		*o.field = v
+	}
+	if err := cfg.finish(); err != nil {
+		return nil, fmt.Errorf("%s: %w", source, err)
+	}
+	return cfg, nil
 }
 
-// Parse reads a config from YAML, fills in defaults and checks it.
+// read returns the config's text and a description of where it came from.
+func read(path string, env Env) ([]byte, string, error) {
+	if path == "" {
+		if v, _ := env(EnvConfigYAML); v != "" {
+			return []byte(v), EnvConfigYAML, nil
+		}
+		path, _ = env(EnvConfig)
+	}
+	if path == "" {
+		path = "idefix.yaml"
+	}
+	data, err := os.ReadFile(path)
+	return data, path, err
+}
+
+// Parse reads a config from YAML, fills in defaults and checks it. Unlike
+// Load it does not look at the environment.
 func Parse(data []byte) (*Config, error) {
+	cfg, err := decode(data, nil)
+	if err != nil {
+		return nil, err
+	}
+	return cfg, cfg.finish()
+}
+
+// decode reads a config and, if env is not nil, expands variables in its
+// values. The config is one YAML document: a second one would be ignored
+// unchecked, so it is an error.
+func decode(data []byte, env Env) (*Config, error) {
 	var cfg Config
-	dec := yaml.NewDecoder(bytes.NewReader(data))
-	dec.KnownFields(true)
-	if err := dec.Decode(&cfg); err != nil {
+	var doc, next yaml.Node
+	d := yaml.NewDecoder(bytes.NewReader(data))
+	if err := d.Decode(&doc); err != nil && !errors.Is(err, io.EOF) {
 		return nil, fmt.Errorf("parse config: %w", err)
 	}
-	if cfg.Listen == "" {
-		cfg.Listen = ":8080"
+	switch err := d.Decode(&next); {
+	case errors.Is(err, io.EOF):
+	case err != nil:
+		return nil, fmt.Errorf("parse config: %w", err)
+	default:
+		return nil, fmt.Errorf("parse config: line %d: a config must be a single YAML document; remove the --- and what follows, or move it into the first document", next.Line)
 	}
-	if cfg.Issuer == "" {
-		cfg.Issuer = "http://localhost:8080"
+	if err := prepare(&doc, reflect.TypeFor[Config](), "", env); err != nil {
+		return nil, fmt.Errorf("parse config: %w", err)
 	}
-	cfg.Issuer = strings.TrimSuffix(cfg.Issuer, "/")
-	if cfg.TokenTTL == 0 {
-		cfg.TokenTTL = time.Hour
+	if err := doc.Decode(&cfg); err != nil {
+		return nil, fmt.Errorf("parse config: %w", err)
 	}
-	return &cfg, cfg.validate()
+	return &cfg, nil
+}
+
+// finish fills in defaults and checks the config.
+func (c *Config) finish() error {
+	if c.Listen == "" {
+		c.Listen = ":8080"
+	}
+	if c.Issuer == "" {
+		c.Issuer = "http://localhost:8080"
+	}
+	if c.TokenTTL == 0 {
+		c.TokenTTL = time.Hour
+	}
+	return c.validate()
+}
+
+// Dynamic is the backchannel_url that takes the origin from each discovery
+// request.
+const Dynamic = "dynamic"
+
+// The errors of the URL checks never show the value: a URL pasted by
+// mistake may carry a password or a token.
+
+// checkIssuer checks an issuer and returns it without a trailing slash.
+func checkIssuer(issuer string) (string, error) {
+	u, err := checkHTTPURL(issuer)
+	switch {
+	case err != nil:
+	case u.String() != issuer:
+		err = errors.New("must be written with special characters in its path percent-encoded")
+	case !cleanPath(u.EscapedPath()):
+		err = errors.New("must have a clean path, without empty, . or .. segments")
+	}
+	if err != nil {
+		return "", fmt.Errorf("issuer %w", err)
+	}
+	return strings.TrimSuffix(issuer, "/"), nil
+}
+
+// cleanPath reports whether an escaped path, without its trailing slash,
+// has no empty, . or .. segments, which routing would clean away. An
+// escaped / stays inside its segment.
+func cleanPath(p string) bool {
+	p = strings.TrimSuffix(p, "/")
+	if p == "" {
+		return true
+	}
+	for _, seg := range strings.Split(p, "/")[1:] {
+		dec, err := url.PathUnescape(seg)
+		if seg == "" || err != nil || dec == "." || dec == ".." {
+			return false
+		}
+	}
+	return true
+}
+
+// checkBackchannelURL checks a backchannel_url and returns it without a
+// trailing slash.
+func checkBackchannelURL(base string) (string, error) {
+	if base == Dynamic {
+		return base, nil
+	}
+	u, err := checkHTTPURL(base)
+	if err == nil && u.EscapedPath() != "" && u.EscapedPath() != "/" {
+		err = errors.New("must not have a path; the endpoints below it keep the issuer's path")
+	}
+	if err != nil {
+		return "", fmt.Errorf("backchannel_url %w; use scheme://host[:port] or %q", err, Dynamic)
+	}
+	return strings.TrimSuffix(base, "/"), nil
+}
+
+// checkHTTPURL parses an absolute http or https URL whose authority passes
+// SplitAuthority, without credentials, query or fragment.
+func checkHTTPURL(s string) (*url.URL, error) {
+	u, err := url.Parse(s)
+	switch {
+	case err != nil:
+		return nil, errors.New("is no URL")
+	case u.User != nil:
+		return nil, errors.New("must not contain credentials")
+	case u.Scheme != "http" && u.Scheme != "https" || u.Opaque != "":
+		return nil, errors.New("must start with http:// or https://")
+	case strings.ContainsAny(s, "?#"):
+		return nil, errors.New("must not have a query or fragment")
+	}
+	if _, _, ok := SplitAuthority(u.Host); !ok {
+		return nil, errors.New("must have a host name or a bracketed IPv6 address, then at most a port from 1 to 65535")
+	}
+	return u, nil
 }
 
 func (c *Config) validate() error {
-	u, err := url.Parse(c.Issuer)
-	if err != nil || u.Scheme == "" || u.Host == "" || u.RawQuery != "" || u.Fragment != "" {
-		return fmt.Errorf("issuer %q must be an absolute URL without query or fragment", c.Issuer)
+	var err error
+	if c.Issuer, err = checkIssuer(c.Issuer); err != nil {
+		return err
+	}
+	if c.BackchannelURL != "" {
+		if c.BackchannelURL, err = checkBackchannelURL(c.BackchannelURL); err != nil {
+			return err
+		}
 	}
 	if len(c.Clients) == 0 {
 		return errors.New("config needs at least one client")

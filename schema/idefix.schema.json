@@ -59,7 +59,14 @@
           ]
         },
         "require_pkce": {
-          "type": "boolean",
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "$ref": "#/$defs/Placeholder"
+            }
+          ],
           "description": "Reject authorization requests without PKCE (S256), as OAuth 2.1 asks of public clients",
           "default": false
         }
@@ -71,6 +78,11 @@
         "redirect_uris"
       ],
       "description": "Client is an OAuth client that may use the provider"
+    },
+    "Placeholder": {
+      "type": "string",
+      "pattern": "\\$\\{[A-Za-z_][A-Za-z0-9_]*(:-[^}\\n]*)?\\}",
+      "description": "A string with ${NAME} or ${NAME:-default}, which idefix replaces with environment variables before it checks the value"
     },
     "User": {
       "properties": {
@@ -201,10 +213,17 @@
   },
   "properties": {
     "issuer": {
-      "type": "string",
-      "pattern": "^https?://[^?#]+$",
-      "format": "uri",
-      "description": "Public base URL of the provider. A path is allowed (http://host/oidc); all endpoints are then served below it",
+      "anyOf": [
+        {
+          "type": "string",
+          "pattern": "^https?://[^?#]+$",
+          "format": "uri"
+        },
+        {
+          "$ref": "#/$defs/Placeholder"
+        }
+      ],
+      "description": "Public base URL of the provider. A path is allowed (http://host/oidc), without empty, . or .. segments; all endpoints are then served below it",
       "default": "http://localhost:8080"
     },
     "listen": {
@@ -216,6 +235,23 @@
         "127.0.0.1:8080"
       ]
     },
+    "backchannel_url": {
+      "anyOf": [
+        {
+          "type": "string",
+          "pattern": "^(https?://[^/?#@]+/?|dynamic)$"
+        },
+        {
+          "$ref": "#/$defs/Placeholder"
+        }
+      ],
+      "description": "Base URL under which servers reach the provider, if not the issuer's: scheme://host[:port], without a path, or \"dynamic\" for the origin each discovery request came in through. Discovery then lists the endpoints only servers call (token, userinfo, jwks_uri, introspection, revocation) at this base plus the issuer's path; the browser endpoints and the issuer stay. Suits confidential server clients only, not SPAs",
+      "examples": [
+        "http://127.0.0.1:4398",
+        "http://idefix:8080",
+        "dynamic"
+      ]
+    },
     "signing_key_file": {
       "type": "string",
       "description": "PEM file with an RSA private key (PKCS#1 or PKCS#8). If it does not exist, idefix generates a key and saves it there. Without this option every start generates a new key, which invalidates earlier tokens",
@@ -224,8 +260,15 @@
       ]
     },
     "token_ttl": {
-      "type": "string",
-      "pattern": "^([0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$",
+      "anyOf": [
+        {
+          "type": "string",
+          "pattern": "^([0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$"
+        },
+        {
+          "$ref": "#/$defs/Placeholder"
+        }
+      ],
       "description": "Lifetime of access and ID tokens, as a Go duration such as 15m or 1h",
       "default": "1h",
       "examples": [
@@ -234,7 +277,14 @@
       ]
     },
     "claims_by_scope": {
-      "type": "boolean",
+      "anyOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "$ref": "#/$defs/Placeholder"
+        }
+      ],
       "description": "Release a user's claims only for the scopes that cover them, as the OIDC standard scopes profile, email, address and phone do. Claims no scope covers are always released",
       "default": false
     },

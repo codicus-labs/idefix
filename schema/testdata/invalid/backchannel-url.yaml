@@ -1,0 +1,4 @@
+# backchannel_url takes no path.
+backchannel_url: http://idefix:8080/oidc
+clients: [{id: app, redirect_uris: ["*"]}]
+users: [{id: alice}]
