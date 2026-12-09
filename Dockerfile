@@ -17,4 +17,10 @@ COPY idefix.yaml /etc/idefix/config.yaml
 ENV IDEFIX_CONFIG=/etc/idefix/config.yaml
 USER 65534:65534
 EXPOSE 8080
+# The image has no shell or curl: idefix asks its own /healthz, at the listen
+# address and below the issuer's path of the same config. So configure it by
+# the mounted file, IDEFIX_CONFIG or IDEFIX_CONFIG_YAML, not by -config,
+# which the health check does not see.
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --start-interval=1s --retries=3 \
+  CMD ["/idefix", "healthcheck"]
 ENTRYPOINT ["/idefix"]

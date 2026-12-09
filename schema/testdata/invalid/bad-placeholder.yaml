@@ -1,0 +1,4 @@
+# ${1BAD} is no valid placeholder, so the value must match the option.
+token_ttl: ${1BAD}
+clients: [{id: app, redirect_uris: ["*"]}]
+users: [{id: alice}]

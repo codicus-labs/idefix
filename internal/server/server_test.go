@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -474,6 +475,60 @@ scope_claims:
 	}
 	if c := claimsFor("openid email groups"); c["email"] == nil || c["groups"] == nil || c["name"] != nil {
 		t.Errorf("openid email groups: %v", c)
+	}
+}
+
+// A key inside a claim object is its text, even if it looks like a number
+// or a bool: 0x2a and 42 stay apart, and true can be serialized.
+func TestClaimKeysKeepTheirText(t *testing.T) {
+	for _, tc := range []struct {
+		labels string
+		want   any
+	}{
+		{"{0x2a: first, 42: second}", map[string]any{"0x2a": "first", "42": "second"}},
+		{"{true: region}", map[string]any{"true": "region"}},
+		{"[{nested: {1.0: one, ~x: two}}]", []any{map[string]any{"nested": map[string]any{"1.0": "one", "~x": "two"}}}},
+	} {
+		t.Run(tc.labels, func(t *testing.T) {
+			cfg, err := config.Parse([]byte(`
+issuer: http://idp.test/oidc
+clients: [{id: app, secret: s3cret, redirect_uris: ["*"]}]
+users: [{id: alice, password: wonderland, claims: {labels: ` + tc.labels + `}}]
+`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			sg, _ := jwt.New("")
+			s := New(cfg, sg)
+			ts := httptest.NewServer(s.Handler())
+			defer ts.Close()
+
+			status, tok := postToken(t, ts, url.Values{"grant_type": {"password"}, "username": {"alice"},
+				"password": {"wonderland"}, "scope": {"openid"}}, "app", "s3cret")
+			if status != 200 {
+				t.Fatalf("token: status %d %v", status, tok)
+			}
+			idToken, err := s.signer.Verify(tok["id_token"].(string), s.now())
+			if err != nil {
+				t.Fatal(err)
+			}
+			req, _ := http.NewRequest("GET", ts.URL+"/oidc/userinfo", nil)
+			req.Header.Set("Authorization", "Bearer "+tok["access_token"].(string))
+			res, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer res.Body.Close()
+			var userinfo map[string]any
+			if err := json.NewDecoder(res.Body).Decode(&userinfo); err != nil {
+				t.Fatal(err)
+			}
+			for how, claims := range map[string]map[string]any{"id token": idToken, "userinfo": userinfo} {
+				if !reflect.DeepEqual(claims["labels"], tc.want) {
+					t.Errorf("%s: labels %#v, want %#v", how, claims["labels"], tc.want)
+				}
+			}
+		})
 	}
 }
 

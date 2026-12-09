@@ -45,7 +45,9 @@ run = "go test -count=1 ./..."
 description = "Lint the schema and validate the configs against it"
 run = [
   "jsonschema lint schema/idefix.schema.json",
-  "jsonschema validate schema/idefix.schema.json idefix.yaml e2e/browser/idefix.browser.yaml",
+  "jsonschema validate schema/idefix.schema.json idefix.yaml e2e/browser/idefix.browser.yaml schema/testdata/valid/*.yaml",
+  # Each of these must fail.
+  'for f in schema/testdata/invalid/*.yaml; do if jsonschema validate schema/idefix.schema.json "$f" >/dev/null 2>&1; then echo "$f: valid, but must be invalid"; exit 1; fi; done',
 ]
 
 [tasks.check]

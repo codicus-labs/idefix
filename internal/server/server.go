@@ -10,9 +10,11 @@ import (
 	"html"
 	"log/slog"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -28,10 +30,39 @@ type Server struct {
 	clients map[string]*config.Client
 	users   map[string]*config.User
 	claims  *claimFilter
-	// prefix is the issuer's path, so routes live below it.
+	// prefix is the issuer's escaped path, so routes live below it.
 	prefix string
-	now    func() time.Time
+	// backchannel is the base of the endpoints only servers call: the
+	// backchannel URL plus prefix, or the issuer. If dynamic, it is the
+	// origin of each discovery request plus prefix instead.
+	backchannel string
+	dynamic     bool
+	// issuerOrigin is the issuer's, for dynamic mode.
+	issuerOrigin origin
+	now          func() time.Time
 }
+
+// origin is a normalized origin: a lower-case host name or a canonical IP
+// address, and the effective port as a number. An IPv4-mapped IPv6
+// address stays apart from the IPv4 address it maps.
+type origin struct {
+	scheme, host string
+	port         int
+}
+
+// newOrigin makes an origin of an authority that passed SplitAuthority.
+func newOrigin(scheme, host, port string) origin {
+	o := origin{scheme: scheme, host: strings.ToLower(host), port: defaultPort[scheme]}
+	if ip, err := netip.ParseAddr(host); err == nil {
+		o.host = ip.String()
+	}
+	if port != "" {
+		o.port, _ = strconv.Atoi(port)
+	}
+	return o
+}
+
+var defaultPort = map[string]int{"http": 80, "https": 443}
 
 // New returns a provider for cfg that signs tokens with sg.
 func New(cfg *config.Config, sg *jwt.Signer) *Server {
@@ -51,8 +82,49 @@ func New(cfg *config.Config, sg *jwt.Signer) *Server {
 		s.users[cfg.Users[i].ID] = &cfg.Users[i]
 	}
 	u, _ := url.Parse(cfg.Issuer)
-	s.prefix = strings.TrimSuffix(u.Path, "/")
+	s.prefix = strings.TrimSuffix(u.EscapedPath(), "/")
+	host, port, _ := config.SplitAuthority(u.Host)
+	s.issuerOrigin = newOrigin(u.Scheme, host, port)
+	switch cfg.BackchannelURL {
+	case "":
+		s.backchannel = cfg.Issuer
+	case config.Dynamic:
+		s.backchannel, s.dynamic = cfg.Issuer, true
+	default:
+		s.backchannel = cfg.BackchannelURL + s.prefix
+	}
 	return s
+}
+
+// backchannelBase is the base of the endpoints only servers call, for the
+// discovery request r. In dynamic mode a request through another origin
+// than the issuer's gets that origin, so a server that fetched discovery
+// at an internal address calls the other endpoints there too. Forwarded
+// headers are ignored; a Host that does not make a valid origin falls back
+// to the issuer.
+func (s *Server) backchannelBase(r *http.Request) string {
+	if !s.dynamic {
+		return s.backchannel
+	}
+	scheme := "http"
+	if r.TLS != nil {
+		scheme = "https"
+	}
+	host, port, ok := config.SplitAuthority(r.Host)
+	if !ok {
+		return s.backchannel
+	}
+	if newOrigin(scheme, host, port) == s.issuerOrigin {
+		return s.backchannel
+	}
+	// An assumption, not proof: idefix serves no TLS itself, so a plain
+	// request for the authority of an HTTPS issuer is taken to come
+	// through a proxy that ended TLS, and means the issuer. A direct plain
+	// request for that authority looks the same and gets the issuer too.
+	if scheme == "http" && s.issuerOrigin.scheme == "https" && newOrigin("https", host, port) == s.issuerOrigin {
+		return s.backchannel
+	}
+	return scheme + "://" + r.Host + s.prefix
 }
 
 // Handler returns the provider's HTTP routes.
@@ -62,9 +134,12 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc(p+"/.well-known/openid-configuration", api(s.discovery, "GET"))
 	// RFC 8414 metadata for plain OAuth clients. The RFC puts an issuer's
 	// path after the well-known part; OIDC-style clients append it instead.
-	mux.HandleFunc(p+"/.well-known/oauth-authorization-server", api(s.discovery, "GET"))
-	if p != "" {
-		mux.HandleFunc("/.well-known/oauth-authorization-server"+p, api(s.discovery, "GET"))
+	// For an issuer path made only of that well-known part, both are the
+	// same route.
+	const wellKnown = "/.well-known/oauth-authorization-server"
+	mux.HandleFunc(p+wellKnown, api(s.discovery, "GET"))
+	if p != "" && !sameRoute(wellKnown+p, p+wellKnown) {
+		mux.HandleFunc(wellKnown+p, api(s.discovery, "GET"))
 	}
 	mux.HandleFunc(p+"/keys", api(s.keys, "GET"))
 	mux.HandleFunc(p+"/token", api(s.token, "POST"))
@@ -77,6 +152,17 @@ func (s *Server) Handler() http.Handler {
 		w.Write([]byte("ok\n"))
 	})
 	return mux
+}
+
+// sameRoute reports whether two escaped paths are the same ServeMux
+// pattern, which compares each segment unescaped. An escaped / stays data
+// inside its segment.
+func sameRoute(a, b string) bool {
+	return slices.EqualFunc(strings.Split(a, "/"), strings.Split(b, "/"), func(x, y string) bool {
+		ux, errX := url.PathUnescape(x)
+		uy, errY := url.PathUnescape(y)
+		return errX == nil && errY == nil && ux == uy
+	})
 }
 
 // api wraps an endpoint that browsers call from scripts, as single-page apps
@@ -103,8 +189,8 @@ func api(h http.HandlerFunc, methods ...string) http.HandlerFunc {
 	}
 }
 
-func (s *Server) discovery(w http.ResponseWriter, _ *http.Request) {
-	iss := s.cfg.Issuer
+func (s *Server) discovery(w http.ResponseWriter, r *http.Request) {
+	iss, back := s.cfg.Issuer, s.backchannelBase(r)
 	claims := map[string]bool{"iss": true, "sub": true, "aud": true, "exp": true, "iat": true, "auth_time": true, "nonce": true}
 	for _, u := range s.cfg.Users {
 		for k := range u.Claims {
@@ -116,15 +202,20 @@ func (s *Server) discovery(w http.ResponseWriter, _ *http.Request) {
 		names = append(names, k)
 	}
 	sort.Strings(names)
+	if s.dynamic {
+		// The server endpoints depend on the Host header, so a shared cache
+		// must not give one host's answer to another.
+		w.Header().Set("Cache-Control", "no-store")
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"issuer":                                        iss,
 		"authorization_endpoint":                        iss + "/authorize",
-		"token_endpoint":                                iss + "/token",
-		"userinfo_endpoint":                             iss + "/userinfo",
-		"jwks_uri":                                      iss + "/keys",
+		"token_endpoint":                                back + "/token",
+		"userinfo_endpoint":                             back + "/userinfo",
+		"jwks_uri":                                      back + "/keys",
 		"end_session_endpoint":                          iss + "/logout",
-		"introspection_endpoint":                        iss + "/introspect",
-		"revocation_endpoint":                           iss + "/revoke",
+		"introspection_endpoint":                        back + "/introspect",
+		"revocation_endpoint":                           back + "/revoke",
 		"response_types_supported":                      []string{"code"},
 		"response_modes_supported":                      []string{"query", "form_post"},
 		"grant_types_supported":                         []string{"authorization_code", "refresh_token", "client_credentials", "password"},

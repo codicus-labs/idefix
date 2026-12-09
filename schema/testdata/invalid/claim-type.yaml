@@ -1,0 +1,3 @@
+# A standard claim keeps its type.
+clients: [{id: app, redirect_uris: ["*"]}]
+users: [{id: alice, claims: {email_verified: "yes"}}]
