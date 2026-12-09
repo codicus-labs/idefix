@@ -1,4 +1,5 @@
-package main
+// Package server serves idefix's OpenID Connect endpoints and login page.
+package server
 
 import (
 	"crypto/sha256"
@@ -14,30 +15,35 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/codicus-labs/idefix/internal/config"
+	"github.com/codicus-labs/idefix/internal/jwt"
 )
 
 //go:embed login.html
 var loginHTML string
 
-type server struct {
-	cfg     *Config
-	signer  *signer
+// Server is a mock OpenID Connect provider for one config.
+type Server struct {
+	cfg     *config.Config
+	signer  *jwt.Signer
 	store   *store
-	clients map[string]*Client
-	users   map[string]*User
+	clients map[string]*config.Client
+	users   map[string]*config.User
 	claims  *claimFilter
 	// prefix is the issuer's path, so routes live below it.
 	prefix string
 	now    func() time.Time
 }
 
-func newServer(cfg *Config, sg *signer) *server {
-	s := &server{
+// New returns a provider for cfg that signs tokens with sg.
+func New(cfg *config.Config, sg *jwt.Signer) *Server {
+	s := &Server{
 		cfg:     cfg,
 		signer:  sg,
 		store:   newStore(),
-		clients: map[string]*Client{},
-		users:   map[string]*User{},
+		clients: map[string]*config.Client{},
+		users:   map[string]*config.User{},
 		claims:  newClaimFilter(cfg),
 		now:     time.Now,
 	}
@@ -52,7 +58,8 @@ func newServer(cfg *Config, sg *signer) *server {
 	return s
 }
 
-func (s *server) routes() http.Handler {
+// Handler returns the provider's HTTP routes.
+func (s *Server) Handler() http.Handler {
 	p := s.prefix
 	mux := http.NewServeMux()
 	mux.HandleFunc(p+"/.well-known/openid-configuration", api(s.discovery, "GET"))
@@ -99,7 +106,7 @@ func api(h http.HandlerFunc, methods ...string) http.HandlerFunc {
 	}
 }
 
-func (s *server) discovery(w http.ResponseWriter, _ *http.Request) {
+func (s *Server) discovery(w http.ResponseWriter, _ *http.Request) {
 	iss := s.cfg.Issuer
 	claims := map[string]bool{"iss": true, "sub": true, "aud": true, "exp": true, "iat": true, "auth_time": true, "nonce": true}
 	for _, u := range s.cfg.Users {
@@ -137,13 +144,13 @@ func (s *server) discovery(w http.ResponseWriter, _ *http.Request) {
 	})
 }
 
-func (s *server) keys(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, http.StatusOK, s.signer.jwks())
+func (s *Server) keys(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, s.signer.JWKS())
 }
 
 // authorize shows the user picker on GET and issues a code once a user is
 // chosen: by the picker's POST or by a login_hint naming a configured user.
-func (s *server) authorize(w http.ResponseWriter, r *http.Request) {
+func (s *Server) authorize(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet && r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
@@ -249,7 +256,7 @@ func (s *server) authorize(w http.ResponseWriter, r *http.Request) {
 
 // renderLogin writes the user picker. It escapes by hand instead of using
 // html/template, whose reflection keeps megabytes of dead code in the binary.
-func (s *server) renderLogin(w http.ResponseWriter, client *Client, q url.Values) {
+func (s *Server) renderLogin(w http.ResponseWriter, client *config.Client, q url.Values) {
 	esc := html.EscapeString
 	var b strings.Builder
 	b.WriteString("<main>\n  <h1>Sign in as …</h1>\n  <p>to <code>" + esc(client.ID) +
@@ -280,7 +287,7 @@ func (s *server) renderLogin(w http.ResponseWriter, client *Client, q url.Values
 	w.Write([]byte(strings.Replace(loginHTML, "{{BODY}}", b.String(), 1)))
 }
 
-func (s *server) token(w http.ResponseWriter, r *http.Request) {
+func (s *Server) token(w http.ResponseWriter, r *http.Request) {
 	if err := r.ParseForm(); err != nil {
 		tokenError(w, http.StatusBadRequest, "invalid_request", "malformed form body")
 		return
@@ -358,7 +365,7 @@ func (s *server) token(w http.ResponseWriter, r *http.Request) {
 			tokenError(w, http.StatusBadRequest, "invalid_target", "the client may not request this audience")
 			return
 		}
-		access, err := s.signer.sign(map[string]any{
+		access, err := s.signer.Sign(map[string]any{
 			"iss":       s.cfg.Issuer,
 			"sub":       client.ID,
 			"aud":       audClaim(audience),
@@ -385,12 +392,12 @@ func (s *server) token(w http.ResponseWriter, r *http.Request) {
 
 // issueTokens answers a token request for a user grant. The ID token comes
 // only with the openid scope. An existing refresh token is kept, not rotated.
-func (s *server) issueTokens(w http.ResponseWriter, client *Client, g grant, refresh string) {
+func (s *Server) issueTokens(w http.ResponseWriter, client *config.Client, g grant, refresh string) {
 	user := s.users[g.userID]
 	now := s.now()
 	exp := now.Add(s.cfg.TokenTTL)
 
-	accessToken, err := s.signer.sign(merge(s.claims.userClaims(user, g.scope), map[string]any{
+	accessToken, err := s.signer.Sign(merge(s.claims.userClaims(user, g.scope), map[string]any{
 		"iss":       s.cfg.Issuer,
 		"sub":       user.ID,
 		"aud":       audClaim(g.audience),
@@ -427,7 +434,7 @@ func (s *server) issueTokens(w http.ResponseWriter, client *Client, g grant, ref
 		if g.nonce != "" {
 			id["nonce"] = g.nonce
 		}
-		if resp["id_token"], err = s.signer.sign(id); err != nil {
+		if resp["id_token"], err = s.signer.Sign(id); err != nil {
 			tokenError(w, http.StatusInternalServerError, "server_error", "could not sign token")
 			return
 		}
@@ -446,7 +453,7 @@ func requestedAudience(form url.Values) []string {
 }
 
 // audienceFor picks an access token's audience for a new grant.
-func audienceFor(c *Client, requested []string) ([]string, bool) {
+func audienceFor(c *config.Client, requested []string) ([]string, bool) {
 	if len(requested) == 0 {
 		if len(c.Audience) > 0 {
 			return c.Audience, true
@@ -484,7 +491,7 @@ func audClaim(aud []string) any {
 	return aud
 }
 
-func (s *server) authenticateClient(r *http.Request) *Client {
+func (s *Server) authenticateClient(r *http.Request) *config.Client {
 	id, secret, basic := r.BasicAuth()
 	if basic {
 		// RFC 6749 2.3.1: Basic credentials are form-encoded first.
@@ -503,7 +510,7 @@ func (s *server) authenticateClient(r *http.Request) *Client {
 	return c
 }
 
-func (s *server) userinfo(w http.ResponseWriter, r *http.Request) {
+func (s *Server) userinfo(w http.ResponseWriter, r *http.Request) {
 	deny := func() {
 		w.Header().Set("WWW-Authenticate", `Bearer error="invalid_token"`)
 		http.Error(w, "invalid token", http.StatusUnauthorized)
@@ -529,7 +536,7 @@ func (s *server) userinfo(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, merge(s.claims.userClaims(user, scope), map[string]any{"sub": user.ID}))
 }
 
-func (s *server) logout(w http.ResponseWriter, r *http.Request) {
+func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	target := q.Get("post_logout_redirect_uri")
 	if target == "" {

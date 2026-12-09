@@ -9,14 +9,43 @@ Not for production: anyone who reaches the login page can sign in as anyone.
 ## Run
 
 ```sh
-go run . -config idefix.yaml
+go run ./cmd/idefix -config idefix.yaml
 # or
 docker build -t idefix .
 docker run --rm -p 8080:8080 -v $PWD/idefix.yaml:/etc/idefix/config.yaml idefix
 ```
 
 The config path comes from `-config`, else `$IDEFIX_CONFIG`, else
-`idefix.yaml`. See [idefix.yaml](idefix.yaml) for every option.
+`idefix.yaml`. See [idefix.yaml](idefix.yaml) for every option. Keep
+machine-specific configs, such as one with your own issuer URL, in
+`*.local.yaml`: Git ignores those.
+
+## Editor support
+
+[schema/idefix.schema.json](schema/idefix.schema.json) describes the config
+file. Editors with the YAML language server (VS Code's YAML extension,
+JetBrains IDEs, Neovim, Helix) then complete keys, show their docs on hover
+and flag mistakes, once the file starts with:
+
+```yaml
+# yaml-language-server: $schema=https://raw.githubusercontent.com/codicus-labs/idefix/main/schema/idefix.schema.json
+```
+
+To validate a config from the command line:
+
+```sh
+mise exec -- jsonschema validate schema/idefix.schema.json my-config.yaml
+```
+
+The schema is generated from the config structs in
+[internal/config](internal/config/config.go): their doc comments become the
+descriptions, their `jsonschema` struct tags the constraints. After changing
+them, run `go generate ./internal/config`; `go test` fails while the schema
+is stale.
+
+When it loads a config, idefix checks the essentials too: unknown keys,
+required fields, duplicate IDs and claims the server sets itself. The schema
+also checks types, such as `email_verified` being a boolean.
 
 ## Endpoints
 
@@ -107,8 +136,8 @@ verification, userinfo and logout. It has its own `go.mod`, so idefix keeps
 its single dependency.
 
 ```sh
-go run . -config idefix.yaml          # idefix on :8080
-cd example && go run .                # app on http://localhost:3000
+go run ./cmd/idefix -config idefix.yaml   # idefix on :8080
+cd example && go run .                     # app on http://localhost:3000
 ```
 
 The app reads `OIDC_ISSUER`, `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET`, `APP_URL`

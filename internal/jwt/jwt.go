@@ -1,4 +1,5 @@
-package main
+// Package jwt issues and checks the RS256 tokens idefix signs.
+package jwt
 
 import (
 	"crypto"
@@ -21,16 +22,16 @@ import (
 
 var b64 = base64.RawURLEncoding
 
-// signer issues and checks RS256 JWTs with a single key.
-type signer struct {
+// Signer issues and checks RS256 JWTs with a single key.
+type Signer struct {
 	key *rsa.PrivateKey
 	kid string
 }
 
-// newSigner loads the key from path. If the file does not exist yet, it
+// New loads the key from path. If the file does not exist yet, it
 // generates a key and saves it there, so tokens survive a restart. Without a
 // path the key lives only as long as the process.
-func newSigner(path string) (*signer, error) {
+func New(path string) (*Signer, error) {
 	var key *rsa.PrivateKey
 	var err error
 	if path == "" {
@@ -45,7 +46,7 @@ func newSigner(path string) (*signer, error) {
 		return nil, err
 	}
 	sum := sha256.Sum256(key.N.Bytes())
-	return &signer{key: key, kid: b64.EncodeToString(sum[:8])}, nil
+	return &Signer{key: key, kid: b64.EncodeToString(sum[:8])}, nil
 }
 
 func loadRSAKey(path string) (*rsa.PrivateKey, error) {
@@ -100,7 +101,8 @@ func createRSAKey(path string) (*rsa.PrivateKey, error) {
 	return key, nil
 }
 
-func (s *signer) sign(claims map[string]any) (string, error) {
+// Sign returns claims as a signed JWT.
+func (s *Signer) Sign(claims map[string]any) (string, error) {
 	header, err := json.Marshal(map[string]string{"alg": "RS256", "typ": "JWT", "kid": s.kid})
 	if err != nil {
 		return "", err
@@ -118,8 +120,9 @@ func (s *signer) sign(claims map[string]any) (string, error) {
 	return input + "." + b64.EncodeToString(sig), nil
 }
 
-// verify checks the signature and expiry of a token this signer issued.
-func (s *signer) verify(token string, now time.Time) (map[string]any, error) {
+// Verify checks the signature and expiry of a token this signer issued and
+// returns its claims.
+func (s *Signer) Verify(token string, now time.Time) (map[string]any, error) {
 	parts := strings.Split(token, ".")
 	if len(parts) != 3 {
 		return nil, errors.New("malformed token")
@@ -147,7 +150,8 @@ func (s *signer) verify(token string, now time.Time) (map[string]any, error) {
 	return claims, nil
 }
 
-func (s *signer) jwks() map[string]any {
+// JWKS returns the public key as a JSON Web Key Set.
+func (s *Signer) JWKS() map[string]any {
 	pub := s.key.PublicKey
 	return map[string]any{"keys": []map[string]string{{
 		"kty": "RSA",

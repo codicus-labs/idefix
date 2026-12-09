@@ -1,7 +1,8 @@
-package main
+package server
 
 import (
 	"crypto/rand"
+	"encoding/base64"
 	"sync"
 	"time"
 )
@@ -101,6 +102,8 @@ func (s *store) isRevoked(jti string) bool {
 	_, ok := s.revoked[jti]
 	return ok
 }
+
+var b64 = base64.RawURLEncoding
 
 func randomToken() string {
 	b := make([]byte, 32)

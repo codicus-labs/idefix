@@ -1,20 +1,12 @@
-package main
+package server
 
 import (
 	"slices"
 	"sort"
 	"strings"
-)
 
-// standardScopeClaims are the scopes OIDC Core 5.4 defines and their claims.
-var standardScopeClaims = map[string][]string{
-	"profile": {"name", "family_name", "given_name", "middle_name", "nickname",
-		"preferred_username", "profile", "picture", "website", "gender",
-		"birthdate", "zoneinfo", "locale", "updated_at"},
-	"email":   {"email", "email_verified"},
-	"address": {"address"},
-	"phone":   {"phone_number", "phone_number_verified"},
-}
+	"github.com/codicus-labs/idefix/internal/config"
+)
 
 // claimFilter decides which user claims a set of scopes releases.
 type claimFilter struct {
@@ -25,12 +17,12 @@ type claimFilter struct {
 }
 
 // newClaimFilter returns nil when the config does not filter by scope.
-func newClaimFilter(cfg *Config) *claimFilter {
+func newClaimFilter(cfg *config.Config) *claimFilter {
 	if !cfg.ClaimsByScope && len(cfg.ScopeClaims) == 0 {
 		return nil
 	}
 	byScope := map[string][]string{}
-	for scope, claims := range standardScopeClaims {
+	for scope, claims := range config.StandardScopeClaims {
 		byScope[scope] = claims
 	}
 	for scope, claims := range cfg.ScopeClaims {
@@ -49,7 +41,7 @@ func newClaimFilter(cfg *Config) *claimFilter {
 
 // userClaims returns the user's claims that the space-separated scope
 // releases; a nil filter releases all of them.
-func (f *claimFilter) userClaims(u *User, scope string) map[string]any {
+func (f *claimFilter) userClaims(u *config.User, scope string) map[string]any {
 	granted := strings.Fields(scope)
 	out := make(map[string]any, len(u.Claims))
 	for k, v := range u.Claims {

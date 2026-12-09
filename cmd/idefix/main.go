@@ -11,6 +11,10 @@ import (
 	"os/signal"
 	"syscall"
 	"time"
+
+	"github.com/codicus-labs/idefix/internal/config"
+	"github.com/codicus-labs/idefix/internal/jwt"
+	"github.com/codicus-labs/idefix/internal/server"
 )
 
 func main() {
@@ -28,17 +32,17 @@ func main() {
 }
 
 func run(path string) error {
-	cfg, err := loadConfig(path)
+	cfg, err := config.Load(path)
 	if err != nil {
 		return err
 	}
-	sg, err := newSigner(cfg.SigningKeyFile)
+	sg, err := jwt.New(cfg.SigningKeyFile)
 	if err != nil {
 		return err
 	}
 	srv := &http.Server{
 		Addr:              cfg.Listen,
-		Handler:           newServer(cfg, sg).routes(),
+		Handler:           server.New(cfg, sg).Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 

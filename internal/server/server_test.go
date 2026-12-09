@@ -1,4 +1,4 @@
-package main
+package server
 
 import (
 	"crypto/sha256"
@@ -7,10 +7,11 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/codicus-labs/idefix/internal/config"
+	"github.com/codicus-labs/idefix/internal/jwt"
 )
 
 const testConfig = `
@@ -35,18 +36,18 @@ users:
       groups: [admins]
 `
 
-func newTestServer(t *testing.T) (*server, *httptest.Server) {
+func newTestServer(t *testing.T) (*Server, *httptest.Server) {
 	t.Helper()
-	cfg, err := parseConfig([]byte(testConfig))
+	cfg, err := config.Parse([]byte(testConfig))
 	if err != nil {
 		t.Fatal(err)
 	}
-	sg, err := newSigner("")
+	sg, err := jwt.New("")
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := newServer(cfg, sg)
-	ts := httptest.NewServer(s.routes())
+	s := New(cfg, sg)
+	ts := httptest.NewServer(s.Handler())
 	t.Cleanup(ts.Close)
 	return s, ts
 }
@@ -126,7 +127,7 @@ func TestCodeFlowWithPKCE(t *testing.T) {
 		t.Fatalf("token: %d %v", status, body)
 	}
 
-	id, err := s.signer.verify(body["id_token"].(string), s.now())
+	id, err := s.signer.Verify(body["id_token"].(string), s.now())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -223,16 +224,6 @@ func TestRejects(t *testing.T) {
 	}
 }
 
-func TestConfigRejectsReservedClaim(t *testing.T) {
-	_, err := parseConfig([]byte(`
-clients: [{id: a, redirect_uris: ["*"]}]
-users: [{id: u, claims: {sub: other}}]
-`))
-	if err == nil || !strings.Contains(err.Error(), "sub") {
-		t.Fatalf("want reserved claim error, got %v", err)
-	}
-}
-
 func TestAuthorizeResponseCarriesIssuer(t *testing.T) {
 	_, ts := newTestServer(t)
 	loc := login(t, ts, url.Values{"client_id": {"app"}, "response_type": {"code"}, "scope": {"openid"}})
@@ -254,7 +245,7 @@ func TestAudience(t *testing.T) {
 	s, ts := newTestServer(t)
 	aud := func(body map[string]any) any {
 		t.Helper()
-		claims, err := s.signer.verify(body["access_token"].(string), s.now())
+		claims, err := s.signer.Verify(body["access_token"].(string), s.now())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -307,7 +298,7 @@ func TestPasswordGrant(t *testing.T) {
 	if status != 200 || body["id_token"] == nil {
 		t.Fatalf("password grant: %d %v", status, body)
 	}
-	claims, _ := s.signer.verify(body["access_token"].(string), s.now())
+	claims, _ := s.signer.Verify(body["access_token"].(string), s.now())
 	if claims["sub"] != "alice" || claims["groups"] == nil {
 		t.Errorf("access token claims: %v", claims)
 	}
@@ -356,24 +347,6 @@ func TestDiscoveryPaths(t *testing.T) {
 		if res.StatusCode != 200 || doc["issuer"] != "http://idp.test/oidc" {
 			t.Errorf("%s: %d %v", path, res.StatusCode, doc["issuer"])
 		}
-	}
-}
-
-func TestSigningKeyPersists(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "key.pem")
-	first, err := newSigner(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if info, err := os.Stat(path); err != nil || info.Mode().Perm() != 0o600 {
-		t.Fatalf("key file: %v %v", info, err)
-	}
-	second, err := newSigner(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if first.kid != second.kid {
-		t.Fatal("restart changed the key")
 	}
 }
 
@@ -464,23 +437,23 @@ func TestFormPost(t *testing.T) {
 }
 
 func TestClaimsByScope(t *testing.T) {
-	cfg, err := parseConfig([]byte(testConfig + `
+	cfg, err := config.Parse([]byte(testConfig + `
 scope_claims:
   groups: [groups]
 `))
 	if err != nil {
 		t.Fatal(err)
 	}
-	sg, _ := newSigner("")
-	s := newServer(cfg, sg)
-	ts := httptest.NewServer(s.routes())
+	sg, _ := jwt.New("")
+	s := New(cfg, sg)
+	ts := httptest.NewServer(s.Handler())
 	defer ts.Close()
 
 	claimsFor := func(scope string) map[string]any {
 		t.Helper()
 		_, tok := postToken(t, ts, url.Values{"grant_type": {"password"}, "username": {"alice"},
 			"password": {"wonderland"}, "scope": {scope}}, "app", "s3cret")
-		claims, err := s.signer.verify(tok["id_token"].(string), s.now())
+		claims, err := s.signer.Verify(tok["id_token"].(string), s.now())
 		if err != nil {
 			t.Fatal(err)
 		}

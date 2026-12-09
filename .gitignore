@@ -1,3 +1,4 @@
 /idefix
 /example/example
-/dev.idefix.yaml
+# Local configs, e.g. with a machine-specific issuer.
+*.local.yaml

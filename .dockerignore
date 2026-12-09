@@ -1,7 +1,7 @@
 *
 !go.mod
 !go.sum
-!*.go
-!login.html
+!cmd
+!internal
 !idefix.yaml
-*_test.go
+**/*_test.go

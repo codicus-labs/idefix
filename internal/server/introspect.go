@@ -1,4 +1,4 @@
-package main
+package server
 
 import (
 	"net/http"
@@ -7,8 +7,8 @@ import (
 
 // accessClaims returns the claims of a valid access token: signed by idefix,
 // for this issuer, unexpired and not revoked.
-func (s *server) accessClaims(token string) (map[string]any, bool) {
-	claims, err := s.signer.verify(token, s.now())
+func (s *Server) accessClaims(token string) (map[string]any, bool) {
+	claims, err := s.signer.Verify(token, s.now())
 	if err != nil || claims["iss"] != s.cfg.Issuer {
 		return nil, false
 	}
@@ -29,7 +29,7 @@ func unixTime(sec float64) time.Time {
 
 // introspect answers RFC 7662 token introspection, for access and refresh
 // tokens. Any confidential client may ask, as resource servers do.
-func (s *server) introspect(w http.ResponseWriter, r *http.Request) {
+func (s *Server) introspect(w http.ResponseWriter, r *http.Request) {
 	if err := r.ParseForm(); err != nil {
 		tokenError(w, http.StatusBadRequest, "invalid_request", "malformed form body")
 		return
@@ -70,7 +70,7 @@ func (s *server) introspect(w http.ResponseWriter, r *http.Request) {
 
 // revoke implements RFC 7009. A client may revoke only its own tokens; any
 // other or unknown token still gets 200, as the RFC asks.
-func (s *server) revoke(w http.ResponseWriter, r *http.Request) {
+func (s *Server) revoke(w http.ResponseWriter, r *http.Request) {
 	if err := r.ParseForm(); err != nil {
 		tokenError(w, http.StatusBadRequest, "invalid_request", "malformed form body")
 		return
