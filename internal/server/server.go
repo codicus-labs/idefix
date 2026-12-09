@@ -20,9 +20,6 @@ import (
 	"github.com/codicus-labs/idefix/internal/jwt"
 )
 
-//go:embed login.html
-var loginHTML string
-
 // Server is a mock OpenID Connect provider for one config.
 type Server struct {
 	cfg     *config.Config
@@ -159,13 +156,13 @@ func (s *Server) authorize(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := r.ParseForm(); err != nil {
-		http.Error(w, "invalid request", http.StatusBadRequest)
+		errorPage(w, http.StatusBadRequest, "Invalid request", err.Error())
 		return
 	}
 	q := r.Form
 	client, ok := s.clients[q.Get("client_id")]
 	if !ok {
-		http.Error(w, "unknown client_id", http.StatusBadRequest)
+		errorPage(w, http.StatusBadRequest, "Unknown client", q.Get("client_id"))
 		return
 	}
 	redirectURI := q.Get("redirect_uri")
@@ -173,7 +170,7 @@ func (s *Server) authorize(w http.ResponseWriter, r *http.Request) {
 		redirectURI = client.RedirectURIs[0]
 	}
 	if redirectURI == "" || !matchURI(client.RedirectURIs, redirectURI) {
-		http.Error(w, "redirect_uri is not registered for this client", http.StatusBadRequest)
+		errorPage(w, http.StatusBadRequest, "Redirect URI not registered", redirectURI)
 		return
 	}
 	state := q.Get("state")
@@ -279,41 +276,6 @@ func (s *Server) authorize(w http.ResponseWriter, r *http.Request) {
 	}, now)
 	slog.Info("login", "client", client.ID, "user", userID)
 	respond(url.Values{"code": {code}})
-}
-
-// renderLogin writes the user picker. It escapes by hand instead of using
-// html/template, whose reflection keeps megabytes of dead code in the binary.
-// The form posts to path without the query: its hidden fields carry the
-// parameters, which would otherwise arrive twice.
-func (s *Server) renderLogin(w http.ResponseWriter, path string, client *config.Client, q url.Values) {
-	esc := html.EscapeString
-	var b strings.Builder
-	b.WriteString("<main>\n  <h1>Sign in as …</h1>\n  <p>to <code>" + esc(client.ID) +
-		"</code>. This is a mock server: pick any user.</p>\n  <form method=\"post\" action=\"" + esc(path) + "\">\n")
-	for k := range q {
-		if k != "user" {
-			b.WriteString(`    <input type="hidden" name="` + esc(k) + `" value="` + esc(q.Get(k)) + "\">\n")
-		}
-	}
-	b.WriteString("    <ul>\n")
-	for _, u := range s.cfg.Users {
-		name, detail := u.ID, u.ID
-		if n, ok := u.Claims["name"].(string); ok && n != "" {
-			name = n
-		}
-		if e, ok := u.Claims["email"].(string); ok && e != "" {
-			detail = e + " · " + u.ID
-		}
-		b.WriteString(`      <li><button type="submit" name="user" value="` + esc(u.ID) + "\">" +
-			`<span class="name">` + esc(name) + `</span><span class="detail">` + esc(detail) +
-			"</span></button></li>\n")
-	}
-	b.WriteString("    </ul>\n  </form>\n</main>")
-
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'")
-	w.Write([]byte(strings.Replace(loginHTML, "{{BODY}}", b.String(), 1)))
 }
 
 func (s *Server) token(w http.ResponseWriter, r *http.Request) {
@@ -606,8 +568,7 @@ func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	target := q.Get("post_logout_redirect_uri")
 	if target == "" {
-		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-		w.Write([]byte("Signed out.\n"))
+		writePage(w, http.StatusOK, "Signed out", "<h1>Signed out</h1>")
 		return
 	}
 	for _, c := range s.cfg.Clients {
@@ -620,7 +581,7 @@ func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	http.Error(w, "post_logout_redirect_uri is not registered for any client", http.StatusBadRequest)
+	errorPage(w, http.StatusBadRequest, "Logout redirect URI not registered", target)
 }
 
 func verifyPKCE(g grant, verifier string) bool {
@@ -645,7 +606,7 @@ func matchURI(allowed []string, uri string) bool {
 func redirect(w http.ResponseWriter, r *http.Request, target string, params url.Values) {
 	u, err := url.Parse(target)
 	if err != nil {
-		http.Error(w, "invalid redirect target", http.StatusBadRequest)
+		errorPage(w, http.StatusBadRequest, "Invalid redirect URI", target)
 		return
 	}
 	q := u.Query()

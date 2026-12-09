@@ -6,7 +6,7 @@ test('signs in through the example app by clicking a user, and signs out', async
   await page.getByRole('link', { name: 'Sign in' }).click();
 
   await expect(page).toHaveURL(new RegExp(`^${IDEFIX}/authorize\\?`));
-  await expect(page.getByRole('heading', { name: 'Sign in as …' })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Sign in to demo' })).toBeVisible();
   await expect(page.getByRole('button')).toHaveCount(2);
   await page.getByRole('button', { name: /Alice Admin/ }).click();
 
