@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
@@ -17,13 +18,25 @@ import (
 	"github.com/codicus-labs/idefix/internal/server"
 )
 
+// Set by the release build; see .goreleaser.yaml.
+var (
+	version = "dev"
+	commit  = "none"
+	date    = "unknown"
+)
+
 func main() {
 	defPath := "idefix.yaml"
 	if v := os.Getenv("IDEFIX_CONFIG"); v != "" {
 		defPath = v
 	}
 	path := flag.String("config", defPath, "path to the config file (env IDEFIX_CONFIG)")
+	showVersion := flag.Bool("version", false, "print the version and exit")
 	flag.Parse()
+	if *showVersion {
+		fmt.Printf("idefix %s (commit %s, %s)\n", version, commit, date)
+		return
+	}
 
 	if err := run(*path); err != nil {
 		slog.Error("idefix failed", "err", err)
@@ -55,7 +68,7 @@ func run(path string) error {
 		srv.Shutdown(shutdown)
 	}()
 
-	slog.Info("idefix listening", "addr", cfg.Listen, "issuer", cfg.Issuer,
+	slog.Info("idefix listening", "version", version, "addr", cfg.Listen, "issuer", cfg.Issuer,
 		"clients", len(cfg.Clients), "users", len(cfg.Users))
 	if err := srv.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
 		return err
