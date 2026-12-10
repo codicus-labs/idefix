@@ -257,6 +257,15 @@ Below the issuer URL:
   curl -u my-app:my-app-secret -d grant_type=password -d username=alice -d password=x -d scope=openid localhost:8080/token
   ```
 
+- **Client authentication:** `client_secret_basic` or `client_secret_post`.
+  In the `Authorization` header, idefix form-decodes the id and secret as
+  RFC 6749 §2.3.1 asks (`%3A` is `:`, `+` is a space), and also takes them
+  as sent, so `curl -u` works with a raw secret such as `100%+raw`. The id
+  names the client whose id is its decoded form, and only if there is none
+  the one with the id as sent: with clients `a b` and `a+b`, the header id
+  `a+b` is `a b`, and `a+b` must be sent as `a%2Bb`. A colon in the id has
+  to be sent as `%3A`.
+
 - **Claims:** all user claims go into every token, unless `claims_by_scope`
   or `scope_claims` limit them to the granted scopes.
 - **Access tokens** are JWTs with `aud` set to the client's `audience`, or
