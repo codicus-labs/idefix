@@ -602,25 +602,6 @@ func audClaim(aud []string) any {
 	return aud
 }
 
-func (s *Server) authenticateClient(r *http.Request) *config.Client {
-	id, secret, basic := r.BasicAuth()
-	if basic {
-		// RFC 6749 2.3.1: Basic credentials are form-encoded first.
-		id, _ = url.QueryUnescape(id)
-		secret, _ = url.QueryUnescape(secret)
-	} else {
-		id, secret = r.PostForm.Get("client_id"), r.PostForm.Get("client_secret")
-	}
-	c, ok := s.clients[id]
-	if !ok {
-		return nil
-	}
-	if c.Secret != "" && subtle.ConstantTimeCompare([]byte(c.Secret), []byte(secret)) != 1 {
-		return nil
-	}
-	return c
-}
-
 func (s *Server) userinfo(w http.ResponseWriter, r *http.Request) {
 	deny := func() {
 		w.Header().Set("WWW-Authenticate", `Bearer error="invalid_token"`)
