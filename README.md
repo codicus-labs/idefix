@@ -1,3 +1,5 @@
+> **Moved:** this repository now lives at https://gitlab.com/codicus-labs/idefix. This GitHub copy is archived and read-only.
+
 # <img src="assets/logo.svg" alt="idefix" height="48">
 
 A tiny mock OpenID Connect provider for development and tests. One YAML file
